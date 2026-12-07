@@ -372,6 +372,7 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vn
 		})
 		copy(pkt.LinkHeader().Push(14), frame[:14])
 		link.InjectInbound(proto, pkt)
+		pkt.DecRef()
 	})
 	link.AddNotify(&enaTxNotifier{link: link, nic: nic, srcMAC: mac})
 	return iface, nil
@@ -398,6 +399,7 @@ func (n *enaTxNotifier) WriteNotify() {
 		for _, v := range pkt.AsSlices() {
 			frame = append(frame, v...)
 		}
+		pkt.DecRef()
 		n.nic.Tx(frame)
 	}
 }
