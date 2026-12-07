@@ -7,8 +7,6 @@ package main
 
 import "github.com/ninjacato/tamago-ec2/bootstrap"
 
-var networkService func()
-
 func main() {
-	bootstrap.Run(networkService)
+	bootstrap.Run(nil)
 }
