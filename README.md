@@ -4,8 +4,8 @@ Bare-metal Go ([TamaGo](https://github.com/usbarmory/tamago)) on AWS EC2
 with no Linux kernel. The EFI binary boots under UEFI on a Nitro instance,
 obtains a VPC address via DHCP on the ENA interface, and serves HTTP diagnostics.
 
-`make all BUCKET=your-s3-bucket` builds the binary, wraps it in a
-GPT-partitioned raw disk image, imports it as an EBS snapshot, registers
+`make all` builds the binary, wraps it in a
+GPT-partitioned raw disk image, uploads its blocks directly to an EBS snapshot, registers
 an AMI, launches an instance, and tails the serial console until the
 HTTP listener reports readiness.
 
@@ -19,21 +19,21 @@ HTTP listener reports readiness.
   - Fedora: `sudo dnf install binutils mtools gdisk`
   - macOS: `brew install binutils mtools gptfdisk`
 - `awscli` v2 and `jq`.
-- An S3 bucket name for staging the raw disk image. Upload checks the bucket
-  and creates it in `REGION` if missing. Use a globally unique name for a new bucket.
-- AWS credentials with `s3:ListBucket` for the check, `s3:CreateBucket` if
-  creation is needed, and permission to: `s3:PutObject`/`s3:GetObject` on
-  that bucket, `ec2:ImportSnapshot`, `ec2:DescribeImportSnapshotTasks`,
+- Python 3 with boto3 on the deployment host.
+- The deploying identity needs `ebs:StartSnapshot`, `ebs:PutSnapshotBlock`,
+  `ebs:CompleteSnapshot`, and `ec2:DescribeSnapshots`. A customer-managed
+  encryption key also requires the applicable KMS permissions.
+- EC2 permissions for the deployment and cleanup steps, including
   `ec2:RegisterImage`, `ec2:RunInstances`, `ec2:GetConsoleOutput`,
   `ec2:TerminateInstances`, `ec2:DeregisterImage`, `ec2:DeleteSnapshot`.
 
 ## Build and boot
 
 ```sh
-make all BUCKET=your-s3-bucket REGION=us-west-2
+make all REGION=us-west-2
 ```
 
-This runs (in order): `efi → img → upload → snapshot → ami → boot → tail`.
+This runs (in order): `efi → img → snapshot → ami → boot → tail`.
 Each step writes a small state file (`.snapshot-id`, `.ami-id`,
 `.instance-id`) so subsequent `make` invocations resume from where you
 left off rather than redoing work.
@@ -63,7 +63,7 @@ IPv4 address via DHCP, and prints `RESULT: NETWORK_READY` when the stack
 is ready to answer ARP. Serial mode leaves the HTTP listener closed. Press Ctrl-C to stop QEMU. For software emulation use
 `make qemu-serial QEMU_ACCEL=tcg`.
 
-Run `make MODE=serial` with your staging bucket and region. Each deployment
+Run `make MODE=serial` with your region. Each deployment
 builds a uniquely stamped image, uploads it, and registers a new AMI.
 The first deployment launches an instance. Later deployments use the saved
 running instance ID and replace its root volume from the new AMI. EC2
@@ -88,8 +88,7 @@ same VPC in the AMI region. The serial demo needs no inbound rule.
 
 | Variable        | Default                                                    | Notes                                                |
 |-----------------|------------------------------------------------------------|------------------------------------------------------|
-| `BUCKET`        | (required)                                                 | S3 bucket for `import-snapshot`.                     |
-| `REGION`        | `us-west-2`                                                | Both `s3 cp` and every `ec2` call.                   |
+| `REGION`        | `us-west-2`                                                | Region for EBS and EC2 calls.                   |
 | `INSTANCE_TYPE` | `t3.micro`                                                 | Smallest Nitro family with UEFI + ENA + 1 GiB RAM.   |
 | `NAME`          | `tamago-ec2`                                     | Used for AMI name and instance Name tag.             |
 | `IMG_SIZE_MB`   | `64`                                                       | Raw image is sparse; AWS expands to ≥ 1 GiB on boot. |
@@ -100,8 +99,6 @@ same VPC in the AMI region. The serial demo needs no inbound rule.
 
 - `make terminate` — terminate the running instance.
 - `make deregister` — deregister the AMI and delete its EBS snapshot.
-- Manually: `aws s3 rm s3://$BUCKET/tamago-ec2.img` to delete
-  the staged image.
 - `make clean` — local artifacts only.
 
 A `t3.micro` runs at ~$0.01/hour on-demand and the EBS volume is ~1 GiB

@@ -25,6 +25,9 @@ deploy_make=("$make_bin" MODE=serial STATE_DIR="$run" SNAPSHOT_ID_FILE="$run/.sn
 # Force a unique stamp even for a redeployment of identical source.
 "${deploy_make[@]}" -W main.go BUILD_STAMP="$stamp" img
 printf '%s\n' "$stamp" > "$run/build-stamp"
+snapshot_start=$SECONDS
+"${deploy_make[@]}" snapshot
+printf 'EBS snapshot ready in %ds\n' "$((SECONDS - snapshot_start))"
 "${deploy_make[@]}" ami
 ami=$(cat "$run/.ami-id-serial")
 "${aws_cli[@]}" ec2 wait image-available --image-ids "$ami"

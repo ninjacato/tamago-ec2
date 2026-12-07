@@ -1,12 +1,10 @@
 # tamago-ec2: bare-metal Go on AWS EC2 via UEFI.
 #
-# `make all BUCKET=your-s3-bucket` produces an AMI and a running EC2
+# `make all` produces an AMI and a running EC2
 # instance whose serial console reports HTTP readiness.
 #
 # Configurable variables (override on the make command line):
 #
-#   BUCKET         S3 bucket for staging the raw disk image (required).
-#                  AWS imports snapshots from S3 objects.
 #   REGION         AWS region (default: us-west-2).
 #   INSTANCE_TYPE  EC2 instance type (default: t3.micro — smallest Nitro
 #                  family with UEFI + ENA).
@@ -15,7 +13,6 @@
 #   TAMAGO         Path to the tamago Go toolchain `go` binary.
 #   OBJCOPY        GNU objcopy (used to convert the Go ELF to PE32+).
 
-BUCKET        ?=
 REGION        ?= us-west-2
 INSTANCE_TYPE ?= t3.micro
 SUBNET_ID     ?=
@@ -61,7 +58,7 @@ SNAPSHOT_ID_FILE := $(STATE_DIR)/.snapshot-id$(SUFFIX)
 AMI_ID_FILE      := $(STATE_DIR)/.ami-id$(SUFFIX)
 INSTANCE_ID_FILE := $(STATE_DIR)/.instance-id$(SUFFIX)
 
-.PHONY: all efi img bucket upload snapshot ami boot tail terminate deregister clean help
+.PHONY: all efi img snapshot ami boot tail terminate deregister clean help
 
 ifeq ($(MODE),serial)
 all:
@@ -74,9 +71,7 @@ help:
 	@echo "Targets (build pipeline runs in order):"
 	@echo "  efi         build $(EFI_BIN) PE32+ EFI app"
 	@echo "  img         build $(IMG) raw GPT disk image"
-	@echo "  bucket      check or create the S3 staging bucket"
-	@echo "  upload      upload $(IMG) to s3://\$$BUCKET/"
-	@echo "  snapshot    import as EBS snapshot (writes $(SNAPSHOT_ID_FILE))"
+	@echo "  snapshot    upload disk blocks directly to an EBS snapshot"
 	@echo "  ami         register AMI from snapshot (writes $(AMI_ID_FILE))"
 	@echo "  boot        run an EC2 instance from the AMI (writes $(INSTANCE_ID_FILE))"
 	@echo "  tail        poll EC2 serial console until HTTP is ready"
@@ -84,7 +79,7 @@ help:
 	@echo "  deregister  deregister the AMI + delete its snapshot"
 	@echo "  clean       remove local build artifacts and state files"
 	@echo ""
-	@echo "Vars:  BUCKET=$(BUCKET)  REGION=$(REGION)  INSTANCE_TYPE=$(INSTANCE_TYPE)"
+	@echo "Vars:  REGION=$(REGION)  INSTANCE_TYPE=$(INSTANCE_TYPE)"
 
 # -- build ------------------------------------------------------------
 
@@ -117,7 +112,7 @@ $(EFI_BIN): $(ELF_BIN)
 	printf '\046\002' | dd of=$(EFI_BIN) bs=1 seek=150 count=2 conv=notrunc 2>/dev/null
 	@ls -lh $(EFI_BIN)
 
-# The same serial disk is used by QEMU and the EC2 import pipeline.
+# The same serial disk is used by QEMU and the EC2 deployment.
 .PHONY: serial-img qemu-serial
 serial-img:
 	$(MAKE) MODE=serial img
@@ -162,52 +157,15 @@ $(IMG): $(EFI_BIN)
 
 # -- AWS pipeline -----------------------------------------------------
 
-bucket:
-	@if [ -z "$(BUCKET)" ]; then echo "error: set BUCKET=your-s3-bucket"; exit 1; fi
-	@set -eu; \
-	if message=$$($(AWS) s3api head-bucket --bucket "$(BUCKET)" 2>&1); then \
-	    exit 0; \
-	fi; \
-	case "$$message" in \
-	    *"(404)"*|*"(NoSuchBucket)"*) ;; \
-	    *) printf '%s\n' "$$message" >&2; exit 1 ;; \
-	esac; \
-	$(AWS) s3 mb "s3://$(BUCKET)"
-
-upload: $(IMG) | bucket
-	$(AWS) s3 cp $(IMG) s3://$(BUCKET)/$(IMG)
-
 snapshot: $(SNAPSHOT_ID_FILE)
 
-# Import the uploaded raw disk image as an EBS snapshot. Poll
-# describe-import-snapshot-tasks until completion.
 $(SNAPSHOT_ID_FILE):
-	@$(MAKE) upload
-	@echo "starting import-snapshot..."
-	@set -eu; task_id=$$($(AWS) ec2 import-snapshot \
-	    --disk-container "Url=s3://$(BUCKET)/$(IMG)" \
-	    --description "$(NAME) import" \
-	    --query ImportTaskId --output text); \
-	 echo "import task: $$task_id"; \
-	 while :; do \
-	    detail=$$($(AWS) ec2 describe-import-snapshot-tasks --import-task-ids "$$task_id" \
-	        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail' --output json); \
-	    status=$$(printf '%s\n' "$$detail" | jq -er '.Status'); \
-	    prog=$$(printf '%s\n' "$$detail" | jq -r '.Progress // empty'); \
-	    echo "  status=$$status progress=$$prog"; \
-	    case "$$status" in \
-	        completed) snap_id=$$(printf '%s\n' "$$detail" | jq -er '.SnapshotId | select(test("^snap-[0-9a-f]+$$"))'); \
-	            printf '%s\n' "$$snap_id" > "$@"; break ;; \
-	        active|pending) ;; \
-	        *) echo "import failed: $$detail" >&2; exit 1 ;; \
-	    esac; \
-	    sleep 5; \
-	 done
-	@echo "snapshot: $$(cat $@)"
+	@$(MAKE) img
+	@python3 scripts/direct-snapshot.py "$(IMG)" "$(REGION)" "$@"
 
 ami: $(AMI_ID_FILE)
 
-# Register an AMI from the imported EBS snapshot, with UEFI boot mode
+# Register an AMI from the EBS snapshot, with UEFI boot mode
 # and ENA support enabled.
 $(AMI_ID_FILE): $(SNAPSHOT_ID_FILE)
 	@set -eu; snap=$$(cat $(SNAPSHOT_ID_FILE)); \
