@@ -18,7 +18,7 @@ import (
 	"log"
 	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"os"
 	"runtime"
 	"time"
@@ -36,10 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
-	"github.com/bradfitz/tailscale-tamago-ec2/dhcp"
-	"tailscale.com/client/tailscale"
-	"tailscale.com/tsnet"
-	"tailscale.com/tsweb"
+	"github.com/ninjacato/tailscale-tamago-ec2/dhcp"
 )
 
 // assumedTSCHzUnderTCG is the TSC frequency to assume when running
@@ -214,35 +211,27 @@ func main() {
 	net.SetDefaultNS([]string{net.JoinHostPort(dns.String(), "53")})
 	log.Printf("netstack ready: dns=%v", dns)
 
-	srv := &tsnet.Server{
-		Hostname:  "tamago-ec2",
-		Store:     new(efiStore),
-		Ephemeral: false,
-		UserLogf:  log.Printf,
-		Logf:      ena.RingLog.Logf,
-	}
-	log.Printf("tsnet: starting up; waiting for login URL")
-	if _, err := srv.LocalClient(); err != nil {
-		nic.Stop()
-		if runErr := <-runDone; runErr != nil {
-			ena.RingLog.Logf("ena.NIC.Run: %v", runErr)
-		}
-		log.Printf("RESULT: TSNET_FAIL err=%v", err)
-		ena.RingLog.Flush(func(s string) { log.Printf("[r] %s", s) })
-		fatal("tsnet failed")
-	}
-	log.Printf("tsnet started; starting HTTP server on :80")
-	ln, err := srv.Listen("tcp", ":80")
+	log.Printf("starting HTTP server on :80")
+	ln, err := net.Listen("tcp", ":80")
 	if err != nil {
-		log.Printf("tsnet Listen: %v", err)
+		log.Printf("HTTP listen: %v", err)
 		halt()
 	}
-	log.Printf("listening on %v:80 over Tailscale", lease.IP)
+	log.Printf("listening on %v:80", lease.IP)
 	mux := http.NewServeMux()
-	tsweb.Debugger(mux)
-	lc, _ := srv.LocalClient()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
+	mux.Handle("/debug/pprof/block", pprof.Handler("block"))
+	mux.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
+	mux.Handle("/debug/pprof/heap", pprof.Handler("heap"))
+	mux.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
+	mux.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		serveStatusPage(w, r, dev, nic, mac, lease, srv, lc)
+		serveStatusPage(w, r, dev, nic, mac, lease)
 	})
 	go http.Serve(ln, mux)
 	halt()
@@ -360,7 +349,7 @@ func halt() {
 	}
 }
 
-func serveStatusPage(w http.ResponseWriter, r *http.Request, dev *ena.Device, nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease, srv *tsnet.Server, lc *tailscale.LocalClient) {
+func serveStatusPage(w http.ResponseWriter, r *http.Request, dev *ena.Device, nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	p := func(f string, a ...any) { fmt.Fprintf(w, f, a...) }
 
@@ -370,28 +359,9 @@ func serveStatusPage(w http.ResponseWriter, r *http.Request, dev *ena.Device, ni
 	p("td,th{border:1px solid #030;padding:4px 8px;text-align:left}pre{background:#000;padding:10px}")
 	p("a{color:#4f4;text-decoration:underline}</style></head><body>")
 	p("<h1>TamaGo on EC2</h1>")
-	p("<p>GOOS=%s GOARCH=%s %s | Image: %s | <a href=\"/debug/\">debug/pprof</a></p>",
+	p("<p>GOOS=%s GOARCH=%s %s | Image: %s | <a href=\"/debug/pprof/\">debug/pprof</a></p>",
 		runtime.GOOS, runtime.GOARCH, runtime.Version(), humanSize(binarySize))
 	p("<p>Build: %s</p>", buildStamp)
-
-	// Tailscale
-	p("<h2>Tailscale</h2>")
-	p("<table>")
-	if lc != nil {
-		st, err := lc.Status(r.Context())
-		if err != nil {
-			p("<tr><td>Status error</td><td>%v</td></tr>", err)
-		} else if st.Self != nil {
-			p("<tr><td>Hostname</td><td>%s</td></tr>", st.Self.HostName)
-			p("<tr><td>DNS Name</td><td>%s</td></tr>", st.Self.DNSName)
-			for _, a := range st.Self.TailscaleIPs {
-				p("<tr><td>Tailscale IP</td><td>%s</td></tr>", a)
-			}
-			p("<tr><td>State</td><td>%s</td></tr>", st.BackendState)
-			p("<tr><td>OS</td><td>%s</td></tr>", st.Self.OS)
-		}
-	}
-	p("</table>")
 
 	// Network
 	p("<h2>Network</h2>")
