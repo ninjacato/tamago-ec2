@@ -42,7 +42,8 @@ IMG      := $(NAME)$(SUFFIX).img
 
 UEFI_TAGS    := linkcpuinit,linkramsize,linkramstart,linkprintk
 BUILD_STAMP ?= $$(date -u +%Y%m%dT%H%M%SZ)
-UEFI_LDFLAGS := -X main.bootMode=$(MODE) -s -w -E cpuinit -T 0x10010000 -R 0x1000
+BOOT_PKG := github.com/ninjacato/tamago-ec2/bootstrap
+UEFI_LDFLAGS := -X $(BOOT_PKG).bootMode=$(MODE) -s -w -E cpuinit -T 0x10010000 -R 0x1000
 GOENV := GOTOOLCHAIN=local GOOS=tamago GOOSPKG=github.com/usbarmory/tamago GOARCH=amd64
 
 # AWS commands all carry --region to avoid depending on ambient default.
@@ -91,13 +92,13 @@ efi: $(EFI_BIN)
 
 BOOT_SOURCES := $(wildcard ../go-boot/go.mod ../go-boot/uefi/*.go ../go-boot/uefi/*.s ../go-boot/uefi/x64/*.go ../go-boot/uefi/x64/*.s)
 
-$(ELF_BIN): *.go *.s dhcp/*.go Makefile go.mod go.sum $(BOOT_SOURCES)
+$(ELF_BIN): *.go bootstrap/*.go bootstrap/*.s dhcp/*.go Makefile go.mod go.sum $(BOOT_SOURCES)
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
-	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$(BUILD_STAMP)" \
+	    -ldflags "$(UEFI_LDFLAGS) -X $(BOOT_PKG).buildStamp=$(BUILD_STAMP)" \
 	    -o $(ELF_BIN) .
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
-	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$(BUILD_STAMP) -X main.binarySizeStr=$$(stat -c%s $(ELF_BIN))" \
+	    -ldflags "$(UEFI_LDFLAGS) -X $(BOOT_PKG).buildStamp=$(BUILD_STAMP) -X $(BOOT_PKG).binarySizeStr=$$(stat -c%s $(ELF_BIN))" \
 	    -o $(ELF_BIN) .
 
 # objcopy turns the Go-produced ELF into a PE32+ efi-app. The two-byte

@@ -3,7 +3,7 @@
 
 //go:build tamago && amd64
 
-package main
+package bootstrap
 
 // CPU control register / flags helpers (asm in envdump_amd64.s).
 // These are used by the HTTP status page to show low-level CPU

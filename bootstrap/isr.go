@@ -3,7 +3,7 @@
 
 //go:build tamago && amd64
 
-package main
+package bootstrap
 
 import (
 	"encoding/binary"

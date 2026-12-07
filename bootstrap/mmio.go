@@ -3,7 +3,7 @@
 
 //go:build tamago && amd64
 
-package main
+package bootstrap
 
 // read32 performs a forced 32-bit MMIO load at addr.
 // Implementation in mmio_amd64.s.

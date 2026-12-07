@@ -3,7 +3,7 @@
 
 //go:build tamago && amd64
 
-package main
+package bootstrap
 
 // Minimal 16550 UART driver at I/O port 0x3f8 (COM1).
 // EC2's Nitro firmware emulates a standard 16550 there; UEFI's ConOut
