@@ -19,8 +19,10 @@ HTTP listener reports readiness.
   - Fedora: `sudo dnf install binutils mtools gdisk`
   - macOS: `brew install binutils mtools gptfdisk`
 - `awscli` v2 and `jq`.
-- An S3 bucket in your region for staging the raw disk image.
-- AWS credentials with permission to: `s3:PutObject`/`s3:GetObject` on
+- An S3 bucket name for staging the raw disk image. Upload checks the bucket
+  and creates it in `REGION` if missing. Use a globally unique name for a new bucket.
+- AWS credentials with `s3:ListBucket` for the check, `s3:CreateBucket` if
+  creation is needed, and permission to: `s3:PutObject`/`s3:GetObject` on
   that bucket, `ec2:ImportSnapshot`, `ec2:DescribeImportSnapshotTasks`,
   `ec2:RegisterImage`, `ec2:RunInstances`, `ec2:GetConsoleOutput`,
   `ec2:TerminateInstances`, `ec2:DeregisterImage`, `ec2:DeleteSnapshot`.
@@ -63,6 +65,10 @@ To check EC2, run `make MODE=serial all BUCKET=your-s3-bucket` using the
 same build directory. This imports the same `tamago-ec2-serial.img` and
 waits for the serial marker. Compare its build stamp with QEMU's. Run
 `make MODE=serial terminate` and `make MODE=serial deregister` for cleanup.
+
+For a custom VPC, pass `SUBNET_ID=subnet-...` and optionally
+`SECURITY_GROUP_ID=sg-...` to the launch command. Both must belong to the
+same VPC in the AMI region. The serial demo needs no inbound rule.
 
 ## Variables
 

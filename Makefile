@@ -18,9 +18,11 @@
 BUCKET        ?=
 REGION        ?= us-west-2
 INSTANCE_TYPE ?= t3.micro
+SUBNET_ID     ?=
+SECURITY_GROUP_ID ?=
 NAME          ?= tamago-ec2
 IMG_SIZE_MB   ?= 64
-TAMAGO        ?= /home/ubuntu/src/github.com/usbarmory/tamago-go/bin/go
+TAMAGO        ?= ../tamago/bin/go
 OBJCOPY       ?= $(shell command -v objcopy 2>/dev/null || command -v gobjcopy 2>/dev/null)
 
 MODE ?= http
@@ -51,7 +53,7 @@ SNAPSHOT_ID_FILE := .snapshot-id$(SUFFIX)
 AMI_ID_FILE      := .ami-id$(SUFFIX)
 INSTANCE_ID_FILE := .instance-id$(SUFFIX)
 
-.PHONY: all efi img upload snapshot ami boot tail terminate deregister clean help
+.PHONY: all efi img bucket upload snapshot ami boot tail terminate deregister clean help
 
 all: tail
 
@@ -59,6 +61,7 @@ help:
 	@echo "Targets (build pipeline runs in order):"
 	@echo "  efi         build $(EFI_BIN) PE32+ EFI app"
 	@echo "  img         build $(IMG) raw GPT disk image"
+	@echo "  bucket      check or create the S3 staging bucket"
 	@echo "  upload      upload $(IMG) to s3://\$$BUCKET/"
 	@echo "  snapshot    import as EBS snapshot (writes $(SNAPSHOT_ID_FILE))"
 	@echo "  ami         register AMI from snapshot (writes $(AMI_ID_FILE))"
@@ -144,32 +147,45 @@ $(IMG): $(EFI_BIN)
 
 # -- AWS pipeline -----------------------------------------------------
 
-upload: $(IMG)
+bucket:
 	@if [ -z "$(BUCKET)" ]; then echo "error: set BUCKET=your-s3-bucket"; exit 1; fi
+	@set -eu; \
+	if message=$$($(AWS) s3api head-bucket --bucket "$(BUCKET)" 2>&1); then \
+	    exit 0; \
+	fi; \
+	case "$$message" in \
+	    *"(404)"*|*"(NoSuchBucket)"*) ;; \
+	    *) printf '%s\n' "$$message" >&2; exit 1 ;; \
+	esac; \
+	$(AWS) s3 mb "s3://$(BUCKET)"
+
+upload: $(IMG) | bucket
 	$(AWS) s3 cp $(IMG) s3://$(BUCKET)/$(IMG)
 
 snapshot: $(SNAPSHOT_ID_FILE)
 
 # Import the uploaded raw disk image as an EBS snapshot. Poll
 # describe-import-snapshot-tasks until completion.
-$(SNAPSHOT_ID_FILE): upload
+$(SNAPSHOT_ID_FILE):
+	@$(MAKE) upload
 	@echo "starting import-snapshot..."
-	@task_id=$$($(AWS) ec2 import-snapshot \
+	@set -eu; task_id=$$($(AWS) ec2 import-snapshot \
 	    --disk-container "Url=s3://$(BUCKET)/$(IMG)" \
 	    --description "$(NAME) import" \
-	    | jq -r .ImportTaskId); \
+	    --query ImportTaskId --output text); \
 	 echo "import task: $$task_id"; \
 	 while :; do \
-	    snap=$$($(AWS) ec2 describe-import-snapshot-tasks --import-task-ids $$task_id \
-	        | jq -r '.ImportSnapshotTasks[0].SnapshotTaskDetail | "\(.Status) \(.Progress // "") \(.SnapshotId // "")"'); \
-	    status=$$(echo $$snap | awk '{print $$1}'); \
-	    prog=$$(echo $$snap | awk '{print $$2}'); \
-	    snap_id=$$(echo $$snap | awk '{print $$3}'); \
+	    detail=$$($(AWS) ec2 describe-import-snapshot-tasks --import-task-ids "$$task_id" \
+	        --query 'ImportSnapshotTasks[0].SnapshotTaskDetail' --output json); \
+	    status=$$(printf '%s\n' "$$detail" | jq -er '.Status'); \
+	    prog=$$(printf '%s\n' "$$detail" | jq -r '.Progress // empty'); \
 	    echo "  status=$$status progress=$$prog"; \
-	    if [ "$$status" = completed ]; then echo $$snap_id > $@; break; fi; \
-	    if [ "$$status" = error ] || [ "$$status" = deleted ]; then \
-	        echo "import failed: $$snap"; exit 1; \
-	    fi; \
+	    case "$$status" in \
+	        completed) snap_id=$$(printf '%s\n' "$$detail" | jq -er '.SnapshotId | select(test("^snap-[0-9a-f]+$$"))'); \
+	            printf '%s\n' "$$snap_id" > "$@"; break ;; \
+	        active|pending) ;; \
+	        *) echo "import failed: $$detail" >&2; exit 1 ;; \
+	    esac; \
 	    sleep 5; \
 	 done
 	@echo "snapshot: $$(cat $@)"
@@ -179,7 +195,8 @@ ami: $(AMI_ID_FILE)
 # Register an AMI from the imported EBS snapshot, with UEFI boot mode
 # and ENA support enabled.
 $(AMI_ID_FILE): $(SNAPSHOT_ID_FILE)
-	@snap=$$(cat $(SNAPSHOT_ID_FILE)); \
+	@set -eu; snap=$$(cat $(SNAPSHOT_ID_FILE)); \
+	 case "$$snap" in snap-?*) ;; *) echo "invalid ID in $(SNAPSHOT_ID_FILE)" >&2; exit 1;; esac; \
 	 stamp=$$(date -u +%Y%m%dT%H%M%SZ); \
 	 echo "registering AMI from $$snap..."; \
 	 ami_id=$$($(AWS) ec2 register-image \
@@ -190,35 +207,39 @@ $(AMI_ID_FILE): $(SNAPSHOT_ID_FILE)
 	    --imds-support v2.0 \
 	    --boot-mode uefi-preferred \
 	    --block-device-mappings "DeviceName=/dev/sda,Ebs={SnapshotId=$$snap,VolumeSize=1}" \
-	    | jq -r .ImageId); \
-	 echo $$ami_id > $@; \
+	    --query ImageId --output text); \
+	 case "$$ami_id" in ami-?*) ;; *) echo "invalid AMI ID: $$ami_id" >&2; exit 1;; esac; \
+	 echo "$$ami_id" > "$@"; \
 	 echo "AMI: $$ami_id"
 
 boot: $(INSTANCE_ID_FILE)
 
-# Launch an EC2 instance from the AMI. We don't pass --security-groups
-# or --subnet-id; AWS uses the account's default VPC + default SG.
-# Override INSTANCE_TYPE for larger boxes.
+# Select a subnet explicitly in accounts without a default VPC.
 $(INSTANCE_ID_FILE): $(AMI_ID_FILE)
-	@ami=$$(cat $(AMI_ID_FILE)); \
+	@set -eu; ami=$$(cat $(AMI_ID_FILE)); \
+	 case "$$ami" in ami-?*) ;; *) echo "invalid ID in $(AMI_ID_FILE)" >&2; exit 1;; esac; \
 	 echo "launching $(INSTANCE_TYPE) from $$ami..."; \
 	 id=$$($(AWS) ec2 run-instances \
 	    --image-id $$ami \
 	    --instance-type $(INSTANCE_TYPE) \
+	    $(if $(SUBNET_ID),--subnet-id "$(SUBNET_ID)") \
+	    $(if $(SECURITY_GROUP_ID),--security-group-ids "$(SECURITY_GROUP_ID)") \
 	    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$(NAME)}]" \
-	    | jq -r '.Instances[0].InstanceId'); \
-	 echo $$id > $@; \
+	    --query 'Instances[0].InstanceId' --output text); \
+	 case "$$id" in i-?*) ;; *) echo "invalid instance ID: $$id" >&2; exit 1;; esac; \
+	 echo "$$id" > "$@"; \
 	 echo "instance: $$id"
 
 # Poll EC2 serial console output every 10 s and stream new bytes to
 # stdout until the guest reports that its HTTP listener is ready.
 tail: $(INSTANCE_ID_FILE)
-	@id=$$(cat $(INSTANCE_ID_FILE)); \
+	@set -eu; id=$$(cat $(INSTANCE_ID_FILE)); \
+	 case "$$id" in i-?*) ;; *) echo "invalid ID in $(INSTANCE_ID_FILE)" >&2; exit 1;; esac; \
 	 echo "tailing console for $$id (Ctrl-C to stop; the instance stays up)"; \
 	 echo "waiting for $(READY_MARKER)..."; \
 	 prev_len=0; \
 	 while :; do \
-	    out=$$($(AWS) ec2 get-console-output --instance-id $$id --latest --query Output --output text 2>/dev/null || true); \
+	    out=$$($(AWS) ec2 get-console-output --instance-id $$id --latest --query Output --output text); \
 	    new_len=$${#out}; \
 	    if [ $$new_len -gt $$prev_len ]; then \
 	        echo "$$out" | tail -c +$$((prev_len + 1)); \
@@ -226,6 +247,10 @@ tail: $(INSTANCE_ID_FILE)
 	    fi; \
 	    if printf '%s\n' "$$out" | grep -Fq '$(READY_MARKER)'; then \
 	        exit 0; \
+	    fi; \
+	    if printf '%s\n' "$$out" | grep -Fq 'could not initialize EFI services'; then \
+	        echo "Guest EFI initialization failed (instance $$id). See console output above." >&2; \
+	        exit 1; \
 	    fi; \
 	    sleep 10; \
 	 done
