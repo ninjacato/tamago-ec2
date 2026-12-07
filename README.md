@@ -58,13 +58,27 @@ make qemu-serial
 
 QEMU uses KVM, Q35, OVMF, one vCPU, COM1, and no NIC. The demo prints
 `RESULT: SERIAL_READY build=<UTC build stamp>` on COM1 before any network
-setup, then idles. Press Ctrl-C to stop QEMU. For software emulation use
+setup. With no NIC it idles. On EC2 it brings up ENA, obtains the private
+IPv4 address via DHCP, and prints `RESULT: NETWORK_READY` when the stack
+is ready to answer ARP. Serial mode leaves the HTTP listener closed. Press Ctrl-C to stop QEMU. For software emulation use
 `make qemu-serial QEMU_ACCEL=tcg`.
 
-To check EC2, run `make MODE=serial all BUCKET=your-s3-bucket` using the
-same build directory. This imports the same `tamago-ec2-serial.img` and
-waits for the serial marker. Compare its build stamp with QEMU's. Run
-`make MODE=serial terminate` and `make MODE=serial deregister` for cleanup.
+Run `make MODE=serial` with your staging bucket and region. Each deployment
+builds a uniquely stamped image, uploads it, and registers a new AMI.
+The first deployment launches an instance. Later deployments use the saved
+running instance ID and replace its root volume from the new AMI. EC2
+reboots the guest. The old root volume is retained and may incur storage
+charges. Each run records its AMI and snapshot in the printed directory.
+
+The target waits for replacement success and the new build stamp on COM1.
+Use `make MODE=serial tail` to resume that wait. A stale or stopped instance
+ID stops deployment. Use `make MODE=serial terminate` to retire the current
+instance. Run `make MODE=serial deregister` to remove the current AMI and
+snapshot, or add `STATE_DIR=.serial-runs/run-XXXXXXXX` to deregister an
+older image. Historical refresh directories can refer to the same instance.
+
+The deploying role needs EC2 permissions to describe instances and images
+and create and describe root volume replacement tasks.
 
 For a custom VPC, pass `SUBNET_ID=subnet-...` and optionally
 `SECURITY_GROUP_ID=sg-...` to the launch command. Both must belong to the

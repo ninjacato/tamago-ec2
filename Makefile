@@ -41,6 +41,7 @@ ELF_BIN  := $(NAME)$(SUFFIX)
 IMG      := $(NAME)$(SUFFIX).img
 
 UEFI_TAGS    := linkcpuinit,linkramsize,linkramstart,linkprintk
+BUILD_STAMP ?= $$(date -u +%Y%m%dT%H%M%SZ)
 UEFI_LDFLAGS := -X main.bootMode=$(MODE) -s -w -E cpuinit -T 0x10010000 -R 0x1000
 GOENV := GOTOOLCHAIN=local GOOS=tamago GOOSPKG=github.com/usbarmory/tamago GOARCH=amd64
 
@@ -49,13 +50,24 @@ AWS := aws --region $(REGION)
 
 # State files written by sub-targets so successive `make ...` invocations
 # can resume without redoing earlier steps.
-SNAPSHOT_ID_FILE := .snapshot-id$(SUFFIX)
-AMI_ID_FILE      := .ami-id$(SUFFIX)
-INSTANCE_ID_FILE := .instance-id$(SUFFIX)
+# Before the first per-run serial deployment, use the original ID files.
+ifeq ($(MODE),serial)
+STATE_DIR ?= $(if $(wildcard .serial-runs/latest),.serial-runs/latest,.)
+else
+STATE_DIR ?= .
+endif
+SNAPSHOT_ID_FILE := $(STATE_DIR)/.snapshot-id$(SUFFIX)
+AMI_ID_FILE      := $(STATE_DIR)/.ami-id$(SUFFIX)
+INSTANCE_ID_FILE := $(STATE_DIR)/.instance-id$(SUFFIX)
 
 .PHONY: all efi img bucket upload snapshot ami boot tail terminate deregister clean help
 
+ifeq ($(MODE),serial)
+all:
+	@REGION="$(REGION)" bash scripts/deploy-serial.sh "$(INSTANCE_ID_FILE)" "$(MAKE_COMMAND)"
+else
 all: tail
+endif
 
 help:
 	@echo "Targets (build pipeline runs in order):"
@@ -82,10 +94,10 @@ BOOT_SOURCES := $(wildcard ../go-boot/go.mod ../go-boot/uefi/*.go ../go-boot/uef
 $(ELF_BIN): *.go *.s dhcp/*.go Makefile go.mod go.sum $(BOOT_SOURCES)
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
-	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$$(date -u +%Y%m%dT%H%M%SZ)" \
+	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$(BUILD_STAMP)" \
 	    -o $(ELF_BIN) .
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
-	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$$(date -u +%Y%m%dT%H%M%SZ) -X main.binarySizeStr=$$(stat -c%s $(ELF_BIN))" \
+	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$(BUILD_STAMP) -X main.binarySizeStr=$$(stat -c%s $(ELF_BIN))" \
 	    -o $(ELF_BIN) .
 
 # objcopy turns the Go-produced ELF into a PE32+ efi-app. The two-byte
@@ -237,8 +249,21 @@ $(INSTANCE_ID_FILE): $(AMI_ID_FILE)
 tail: $(INSTANCE_ID_FILE)
 	@set -eu; id=$$(cat $(INSTANCE_ID_FILE)); \
 	 case "$$id" in i-?*) ;; *) echo "invalid ID in $(INSTANCE_ID_FILE)" >&2; exit 1;; esac; \
+	 marker='$(READY_MARKER)'; \
+	 if [ "$(MODE)" = serial ] && [ -f "$(STATE_DIR)/build-stamp" ]; then \
+	    marker="$$marker$$(cat "$(STATE_DIR)/build-stamp")"; \
+	 fi; \
+	 if [ "$(MODE)" = serial ] && [ -f "$(STATE_DIR)/replacement-task" ]; then \
+	    task=$$(cat "$(STATE_DIR)/replacement-task"); \
+	    while :; do \
+	        state=$$($(AWS) ec2 describe-replace-root-volume-tasks --replace-root-volume-task-ids "$$task" \
+	            --query 'ReplaceRootVolumeTasks[0].TaskState' --output text); \
+	        case "$$state" in succeeded) break ;; pending|in-progress) sleep 5 ;; \
+	            *) echo "Root replacement $$task: $$state" >&2; exit 1 ;; esac; \
+	    done; \
+	 fi; \
 	 echo "tailing console for $$id (Ctrl-C to stop; the instance stays up)"; \
-	 echo "waiting for $(READY_MARKER)..."; \
+	 echo "waiting for $$marker..."; \
 	 prev_len=0; \
 	 while :; do \
 	    out=$$($(AWS) ec2 get-console-output --instance-id $$id --latest --query Output --output text); \
@@ -247,10 +272,10 @@ tail: $(INSTANCE_ID_FILE)
 	        echo "$$out" | tail -c +$$((prev_len + 1)); \
 	        prev_len=$$new_len; \
 	    fi; \
-	    if printf '%s\n' "$$out" | grep -Fq '$(READY_MARKER)'; then \
+	    if printf '%s\n' "$$out" | grep -Fq "$$marker"; then \
 	        exit 0; \
 	    fi; \
-	    if printf '%s\n' "$$out" | grep -Fq 'could not initialize EFI services'; then \
+	    if [ ! -f "$(STATE_DIR)/replacement-task" ] && printf '%s\n' "$$out" | grep -Fq 'could not initialize EFI services'; then \
 	        echo "Guest EFI initialization failed (instance $$id). See console output above." >&2; \
 	        exit 1; \
 	    fi; \

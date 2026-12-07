@@ -19,3 +19,5 @@
 /.snapshot-id-serial
 /.ami-id-serial
 /.instance-id-serial
+
+/.serial-runs/
