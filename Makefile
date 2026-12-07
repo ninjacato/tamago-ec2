@@ -77,7 +77,9 @@ help:
 
 efi: $(EFI_BIN)
 
-$(ELF_BIN): *.go *.s dhcp/*.go Makefile go.mod go.sum
+BOOT_SOURCES := $(wildcard ../go-boot/go.mod ../go-boot/uefi/*.go ../go-boot/uefi/*.s ../go-boot/uefi/x64/*.go ../go-boot/uefi/x64/*.s)
+
+$(ELF_BIN): *.go *.s dhcp/*.go Makefile go.mod go.sum $(BOOT_SOURCES)
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
 	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$$(date -u +%Y%m%dT%H%M%SZ)" \
