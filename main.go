@@ -3,13 +3,9 @@
 
 //go:build tamago && amd64
 
-// Command tailscale-tamago-ec2 boots bare-metal Go on an AWS EC2
+// Command tamago-ec2 boots bare-metal Go on an AWS EC2
 // instance via UEFI, brings up AWS Nitro's ENA NIC, DHCPs an IP from
-// the VPC, and runs tsnet to join a Tailscale tailnet. The Tailscale
-// login URL is logged to the EC2 serial console.
-//
-// This is meant to be built into a small (~22 MB) AMI; the entire
-// userspace is this single statically-linked Go binary.
+// the VPC, and serves HTTP diagnostics on port 80.
 package main
 
 import (
@@ -36,7 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
-	"github.com/ninjacato/tailscale-tamago-ec2/dhcp"
+	"github.com/ninjacato/tamago-ec2/dhcp"
 )
 
 // assumedTSCHzUnderTCG is the TSC frequency to assume when running
@@ -64,7 +60,7 @@ func main() {
 	_ = x64.UEFI.Boot.SetWatchdogTimer(0)
 	fixTSCIfBroken()
 
-	log.Printf("tailscale-tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)
+	log.Printf("tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)
 
 	// Allocate DMA memory above 4 GiB via UEFI.
 	// We try AllocateAddress at 0x1_0000_0000 (4 GiB); if that fails
@@ -217,7 +213,6 @@ func main() {
 		log.Printf("HTTP listen: %v", err)
 		halt()
 	}
-	log.Printf("listening on %v:80", lease.IP)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
@@ -233,8 +228,8 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		serveStatusPage(w, r, dev, nic, mac, lease)
 	})
-	go http.Serve(ln, mux)
-	halt()
+	log.Printf("RESULT: HTTP_READY url=http://%v:80/", lease.IP)
+	fatal("HTTP server stopped: %v", http.Serve(ln, mux))
 }
 
 func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vnet.Interface, error) {

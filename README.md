@@ -1,16 +1,13 @@
-# tailscale-tamago-ec2
+# tamago-ec2
 
 Bare-metal Go ([TamaGo](https://github.com/usbarmory/tamago)) on AWS EC2
-with no Linux kernel. The single ~22 MB EFI binary boots directly under
-UEFI on a Nitro instance, drives Amazon's ENA NIC, DHCPs an IP from the
-VPC, and runs [`tsnet`](https://pkg.go.dev/tailscale.com/tsnet) to join a
-Tailscale tailnet. The Tailscale login URL is logged to the EC2 serial
-console.
+with no Linux kernel. The EFI binary boots under UEFI on a Nitro instance,
+obtains a VPC address via DHCP on the ENA interface, and serves HTTP diagnostics.
 
 `make all BUCKET=your-s3-bucket` builds the binary, wraps it in a
 GPT-partitioned raw disk image, imports it as an EBS snapshot, registers
 an AMI, launches an instance, and tails the serial console until the
-login URL appears.
+HTTP listener reports readiness.
 
 ## Prerequisites
 
@@ -40,10 +37,12 @@ Each step writes a small state file (`.snapshot-id`, `.ami-id`,
 left off rather than redoing work.
 
 `tail` polls `aws ec2 get-console-output` every 10 s, prints the new
-serial output, and exits when it sees `https://login.tailscale.com/...`.
-The instance is left running so you can complete login and visit the
-node over Tailscale. Once logged in, `http://<tailscale-ip>:80` serves a
-status page; `/debug/` exposes net/http/pprof.
+serial output, and exits on `RESULT: HTTP_READY url=http://<private-ip>:80/`.
+Open the logged URL from a client with a route to the VPC. The instance stays
+running. The status page and `/debug/pprof/` share an unauthenticated HTTP
+listener. Restrict inbound TCP port 80 in the instance security group to
+trusted diagnostic clients. To check reachability, run `curl -f http://<private-ip>/`
+from one of those clients.
 
 ## Variables
 
@@ -52,7 +51,7 @@ status page; `/debug/` exposes net/http/pprof.
 | `BUCKET`        | (required)                                                 | S3 bucket for `import-snapshot`.                     |
 | `REGION`        | `us-west-2`                                                | Both `s3 cp` and every `ec2` call.                   |
 | `INSTANCE_TYPE` | `t3.micro`                                                 | Smallest Nitro family with UEFI + ENA + 1 GiB RAM.   |
-| `NAME`          | `tailscale-tamago-ec2`                                     | Used for AMI name and instance Name tag.             |
+| `NAME`          | `tamago-ec2`                                     | Used for AMI name and instance Name tag.             |
 | `IMG_SIZE_MB`   | `64`                                                       | Raw image is sparse; AWS expands to ≥ 1 GiB on boot. |
 | `TAMAGO`        | `/home/.../tamago-go/bin/go`                               | Path to the TamaGo `go` binary.                      |
 | `OBJCOPY`       | auto                                                       | GNU objcopy; on macOS use `brew --prefix binutils`.  |
@@ -61,7 +60,7 @@ status page; `/debug/` exposes net/http/pprof.
 
 - `make terminate` — terminate the running instance.
 - `make deregister` — deregister the AMI and delete its EBS snapshot.
-- Manually: `aws s3 rm s3://$BUCKET/tailscale-tamago-ec2.img` to delete
+- Manually: `aws s3 rm s3://$BUCKET/tamago-ec2.img` to delete
   the staged image.
 - `make clean` — local artifacts only.
 
@@ -73,14 +72,14 @@ but make sure to clean up if you stop iterating.
 
 | File                  | Purpose                                                      |
 |-----------------------|--------------------------------------------------------------|
-| `main.go`             | The bare-metal binary. DMA setup, ENA bring-up, DHCP, tsnet. |
+| `main.go`             | The bare-metal binary. DMA setup, ENA bring-up, DHCP, HTTP diagnostics. |
 | `pte.go`+`.s`         | Page-table cache-attribute helpers (force BAR0 = UC).        |
 | `isr.go`+`.s`         | Minimal IDT + MSI-X interrupt service routine.               |
 | `mmio.go`+`.s`        | Forced 32-bit MMIO load/store helpers (LAPIC / IOAPIC).      |
 | `envdump.go`+`.s`     | CPU/MSR/CPUID accessors for the status page.                 |
 | `serial.go`+`.s`      | 16550 UART driver at port 0x3f8 (EC2 serial console).        |
 | `setvar.go`           | EFI runtime `SetVariable` bridge (go-boot doesn't expose it).|
-| `efistore.go`         | `tsnet.Store` backed by UEFI NVRAM variables.                |
+| `efistore.go`         | State storage backed by UEFI NVRAM variables.                |
 | `dhcp/dhcp.go`        | DHCPv4 client speaking raw Ethernet over the ENA NIC.        |
 | `Makefile`            | Build + AMI + boot + tail pipeline.                          |
 

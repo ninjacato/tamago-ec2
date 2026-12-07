@@ -1,9 +1,14 @@
 # Build artifacts (tamago ELF, PE32+ EFI app, raw disk image).
-/tailscale-tamago-ec2
-/tailscale-tamago-ec2.efi
-/tailscale-tamago-ec2.img
+/tamago-ec2
+/tamago-ec2.efi
+/tamago-ec2.img
 
 # Pipeline state written by the Makefile.
 /.snapshot-id
 /.ami-id
 /.instance-id
+
+# Artifacts from builds before the project rename.
+/tailscale-tamago-ec2
+/tailscale-tamago-ec2.efi
+/tailscale-tamago-ec2.img

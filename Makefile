@@ -1,7 +1,7 @@
-# tailscale-tamago-ec2: bare-metal Go + Tailscale on AWS EC2 via UEFI.
+# tamago-ec2: bare-metal Go on AWS EC2 via UEFI.
 #
 # `make all BUCKET=your-s3-bucket` produces an AMI and a running EC2
-# instance whose serial console contains a Tailscale login URL.
+# instance whose serial console reports HTTP readiness.
 #
 # Configurable variables (override on the make command line):
 #
@@ -10,7 +10,7 @@
 #   REGION         AWS region (default: us-west-2).
 #   INSTANCE_TYPE  EC2 instance type (default: t3.micro — smallest Nitro
 #                  family with UEFI + ENA).
-#   NAME           Tag + AMI base name (default: tailscale-tamago-ec2).
+#   NAME           Tag + AMI base name (default: tamago-ec2).
 #   IMG_SIZE_MB    Raw disk-image size in MiB (default: 64).
 #   TAMAGO         Path to the tamago Go toolchain `go` binary.
 #   OBJCOPY        GNU objcopy (used to convert the Go ELF to PE32+).
@@ -18,7 +18,7 @@
 BUCKET        ?=
 REGION        ?= us-west-2
 INSTANCE_TYPE ?= t3.micro
-NAME          ?= tailscale-tamago-ec2
+NAME          ?= tamago-ec2
 IMG_SIZE_MB   ?= 64
 TAMAGO        ?= /home/ubuntu/src/github.com/usbarmory/tamago-go/bin/go
 OBJCOPY       ?= $(shell command -v objcopy 2>/dev/null || command -v gobjcopy 2>/dev/null)
@@ -52,7 +52,7 @@ help:
 	@echo "  snapshot    import as EBS snapshot (writes $(SNAPSHOT_ID_FILE))"
 	@echo "  ami         register AMI from snapshot (writes $(AMI_ID_FILE))"
 	@echo "  boot        run an EC2 instance from the AMI (writes $(INSTANCE_ID_FILE))"
-	@echo "  tail        poll EC2 serial console until login URL appears"
+	@echo "  tail        poll EC2 serial console until HTTP is ready"
 	@echo "  terminate   terminate the running instance"
 	@echo "  deregister  deregister the AMI + delete its snapshot"
 	@echo "  clean       remove local build artifacts and state files"
@@ -63,7 +63,7 @@ help:
 
 efi: $(EFI_BIN)
 
-$(ELF_BIN): *.go *.s dhcp/*.go go.mod
+$(ELF_BIN): *.go *.s dhcp/*.go go.mod go.sum
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
 	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$$(date -u +%Y%m%dT%H%M%SZ)" \
@@ -184,28 +184,20 @@ $(INSTANCE_ID_FILE): $(AMI_ID_FILE)
 	 echo "instance: $$id"
 
 # Poll EC2 serial console output every 10 s and stream new bytes to
-# stdout, exiting cleanly when a Tailscale login URL appears. The
-# instance is left running so the user can visit the URL and then
-# `make terminate` when done.
+# stdout until the guest reports that its HTTP listener is ready.
 tail: $(INSTANCE_ID_FILE)
 	@id=$$(cat $(INSTANCE_ID_FILE)); \
 	 echo "tailing console for $$id (Ctrl-C to stop; the instance stays up)"; \
-	 echo "looking for Tailscale login URL..."; \
+	 echo "waiting for HTTP listener..."; \
 	 prev_len=0; \
 	 while :; do \
-	    out=$$($(AWS) ec2 get-console-output --instance-id $$id --latest --output text 2>/dev/null || true); \
+	    out=$$($(AWS) ec2 get-console-output --instance-id $$id --latest --query Output --output text 2>/dev/null || true); \
 	    new_len=$${#out}; \
 	    if [ $$new_len -gt $$prev_len ]; then \
 	        echo "$$out" | tail -c +$$((prev_len + 1)); \
 	        prev_len=$$new_len; \
 	    fi; \
-	    url=$$(echo "$$out" | grep -oE 'https://login\.tailscale\.com/[a-zA-Z0-9./?_=-]+' | head -1); \
-	    if [ -n "$$url" ]; then \
-	        echo ""; echo "============================================================"; \
-	        echo "Tailscale login URL: $$url"; \
-	        echo "Instance ID:        $$id"; \
-	        echo "  (instance stays running; \`make terminate\` to shut down)"; \
-	        echo "============================================================"; \
+	    if printf '%s\n' "$$out" | grep -Fq 'RESULT: HTTP_READY url='; then \
 	        exit 0; \
 	    fi; \
 	    sleep 10; \
