@@ -136,7 +136,7 @@ but make sure to clean up if you stop iterating.
 | `Makefile`            | Build + AMI + boot + tail pipeline.                          |
 
 The module replacements in `go.mod` select two published forks for this build.
-[go-boot at `3be9ef2`](https://github.com/ninjacato/go-boot/commit/3be9ef2a3f4573d5095f015eedeaf12f87dbfbe5)
+[go-boot at `8458559`](https://github.com/ninjacato/go-boot/commit/84585594d5fbdddc09a1088b5fe87cc5a880813d)
 reserves UEFI memory before the Go runtime starts.
 [TamaGo at `788b869`](https://github.com/ninjacato/tamago/tree/788b8691491fefb4b566358f3ad24190d49b7e06/soc/amazon/ena)
 provides the EC2 ENA driver. Go fetches both modules during the build.
