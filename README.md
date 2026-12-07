@@ -11,9 +11,9 @@ HTTP listener reports readiness.
 
 ## Prerequisites
 
-- A [TamaGo](https://github.com/usbarmory/tamago-go) Go toolchain. The
-  Makefile defaults to `TAMAGO=/home/ubuntu/src/github.com/usbarmory/tamago-go/bin/go`;
-  override on the command line if yours is elsewhere.
+- The [TamaGo Go 1.26.2 toolchain](https://github.com/usbarmory/tamago-go).
+  The Makefile looks in the Linux user cache by default. Set `TAMAGO` to the
+  absolute path of the compiler if installed elsewhere.
 - GNU binutils (`objcopy`), `mtools`, and `gdisk` (for `sgdisk`).
   - Debian/Ubuntu: `sudo apt install binutils mtools gdisk`
   - Fedora: `sudo dnf install binutils mtools gdisk`
@@ -92,7 +92,7 @@ same VPC in the AMI region. The serial demo needs no inbound rule.
 | `INSTANCE_TYPE` | `t3.micro`                                                 | Smallest Nitro family with UEFI + ENA + 1 GiB RAM.   |
 | `NAME`          | `tamago-ec2`                                     | Used for AMI name and instance Name tag.             |
 | `IMG_SIZE_MB`   | `64`                                                       | Raw image is sparse; AWS expands to ≥ 1 GiB on boot. |
-| `TAMAGO`        | `/home/.../tamago-go/bin/go`                               | Path to the TamaGo `go` binary.                      |
+| `TAMAGO`        | `${XDG_CACHE_HOME:-$HOME/.cache}/tamago-go/tamago-go1.26.2/bin/go` | Path to the TamaGo `go` binary.                      |
 | `OBJCOPY`       | auto                                                       | GNU objcopy; on macOS use `brew --prefix binutils`.  |
 
 ## Cleanup
@@ -120,8 +120,8 @@ but make sure to clean up if you stop iterating.
 | `dhcp/dhcp.go`        | DHCPv4 client speaking raw Ethernet over the ENA NIC.        |
 | `Makefile`            | Build + AMI + boot + tail pipeline.                          |
 
-The ENA driver itself lives upstream at
-[`github.com/ninjacato/tamago` (branch `ena`)](https://github.com/ninjacato/tamago/tree/ena),
-in `soc/amazon/ena/`. A `replace` in `go.mod` pins that fork; the
-intent is to upstream to `github.com/usbarmory/tamago` and drop the
-replace.
+The module replacements in `go.mod` select two published forks for this build.
+[go-boot at `3be9ef2`](https://github.com/ninjacato/go-boot/commit/3be9ef2a3f4573d5095f015eedeaf12f87dbfbe5)
+reserves UEFI memory before the Go runtime starts.
+[TamaGo at `788b869`](https://github.com/ninjacato/tamago/tree/788b8691491fefb4b566358f3ad24190d49b7e06/soc/amazon/ena)
+provides the EC2 ENA driver. Go fetches both modules during the build.

@@ -2,8 +2,8 @@ module github.com/ninjacato/tamago-ec2
 
 go 1.26.2
 
-// Local checkout of github.com/ninjacato/go-boot with the UEFI startup fix.
-replace github.com/usbarmory/go-boot => ../go-boot
+// Pin the UEFI startup fix compatible with Go 1.26.2.
+replace github.com/usbarmory/go-boot => github.com/ninjacato/go-boot v0.0.0-20261207083638-3be9ef2a3f45
 
 // The ENA driver lives in soc/amazon/ena under the github.com/usbarmory/tamago
 // import path. The fork at github.com/ninjacato/tamago tracks an "ena" branch

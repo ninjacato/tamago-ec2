@@ -19,7 +19,7 @@ SUBNET_ID     ?=
 SECURITY_GROUP_ID ?=
 NAME          ?= tamago-ec2
 IMG_SIZE_MB   ?= 64
-TAMAGO        ?= ../tamago/bin/go
+TAMAGO        ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/tamago-go/tamago-go1.26.2/bin/go
 OBJCOPY       ?= $(shell command -v objcopy 2>/dev/null || command -v gobjcopy 2>/dev/null)
 
 MODE ?= http
@@ -85,9 +85,7 @@ help:
 
 efi: $(EFI_BIN)
 
-BOOT_SOURCES := $(wildcard ../go-boot/go.mod ../go-boot/uefi/*.go ../go-boot/uefi/*.s ../go-boot/uefi/x64/*.go ../go-boot/uefi/x64/*.s)
-
-$(ELF_BIN): internal/ssmenv/*.go certs/*.go certs/amazon-root-ca-1.pem *.go bootstrap/*.go bootstrap/*.s dhcp/*.go Makefile go.mod go.sum $(BOOT_SOURCES)
+$(ELF_BIN): internal/ssmenv/*.go certs/*.go certs/amazon-root-ca-1.pem *.go bootstrap/*.go bootstrap/*.s dhcp/*.go Makefile go.mod go.sum
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
 	    -ldflags "$(UEFI_LDFLAGS) -X $(BOOT_PKG).buildStamp=$(BUILD_STAMP)" \
