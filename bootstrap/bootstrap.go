@@ -9,6 +9,7 @@
 package bootstrap
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/ninjacato/tamago-ec2/certs"
 	"github.com/ninjacato/tamago-ec2/dhcp"
+	"github.com/ninjacato/tamago-ec2/internal/ssmenv"
 )
 
 // assumedTSCHzUnderTCG is the TSC frequency to assume when running
@@ -56,6 +58,9 @@ func fixTSCIfBroken() {
 }
 
 var bootMode = "http"
+
+// Set by the image build for services using /application/<service>.
+var ssmService string
 
 // Run initializes networking and diagnostics and invokes start once the guest is ready.
 // A nil callback selects the standalone diagnostics or serial boot demo.
@@ -255,6 +260,16 @@ func Run(start func()) {
 	log.Printf("RESULT: HTTP_READY url=http://%v:80/", lease.IP)
 	if start != nil {
 		go func() {
+			if ssmService != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				count, err := ssmenv.Load(ctx, ssmService)
+				cancel()
+				if err != nil {
+					log.Printf("RESULT: SERVICE_CONFIG_FAIL build=%s err=%v", buildStamp, err)
+					return
+				}
+				log.Printf("RESULT: SERVICE_CONFIG_OK build=%s service=%s parameters=%d", buildStamp, ssmService, count)
+			}
 			log.Printf("RESULT: SERVICE_STARTING build=%s", buildStamp)
 			start()
 		}()
