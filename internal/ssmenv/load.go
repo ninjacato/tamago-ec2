@@ -17,17 +17,12 @@ import (
 var serviceName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func Load(ctx context.Context, service string) (int, error) {
+func Load(ctx context.Context, md *imds.Client, region, service string) (int, error) {
 	if !serviceName.MatchString(service) || service == "." || service == ".." {
 		return 0, fmt.Errorf("invalid SSM service name %q", service)
 	}
-	md := imds.New(imds.Options{EnableFallback: aws.FalseTernary})
-	region, err := md.GetRegion(ctx, &imds.GetRegionInput{})
-	if err != nil {
-		return 0, fmt.Errorf("get instance region: %w", err)
-	}
 	role := ec2rolecreds.New(func(o *ec2rolecreds.Options) { o.Client = md })
-	client := ssm.NewFromConfig(aws.Config{Region: region.Region, Credentials: aws.NewCredentialsCache(role)})
+	client := ssm.NewFromConfig(aws.Config{Region: region, Credentials: aws.NewCredentialsCache(role)})
 	return loadPath(ctx, client, "/application/"+service)
 }
 

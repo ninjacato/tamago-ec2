@@ -46,6 +46,21 @@ listener. Restrict inbound TCP port 80 in the instance security group to
 trusted diagnostic clients. To check reachability, run `curl -f http://<private-ip>/`
 from one of those clients.
 
+## TLS trust at boot
+
+After DHCP and DNS are ready, every networked EC2 boot reads the instance region
+from IMDSv2 and downloads the regional RDS CA bundle over HTTPS. In commercial
+regions the guest needs outbound TCP 443 to `truststore.pki.rds.amazonaws.com`.
+A private subnet needs a route for that traffic. An SSM endpoint alone is
+insufficient. The public download requires no IAM permission.
+
+Bootstrap authenticates the download using the embedded Amazon Root CA 1, then
+installs that root and the regional RDS roots together for Go TLS clients. A
+service connecting to an RDS database in the same region can use the normal
+database hostname and `sslmode=verify-full`. Look for `RESULT: RDS_ROOTS_OK` on
+the serial console before HTTP or service startup. If region discovery or the
+bounded download fails, the guest logs `RESULT: RDS_ROOTS_FAIL` and halts.
+
 ## Serial boot demo
 
 Set `TAMAGO` to the absolute path of your TamaGo compiler. On Ubuntu install

@@ -20,6 +20,8 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/usbarmory/go-boot/uefi"
 	"github.com/usbarmory/go-boot/uefi/x64"
 	"github.com/usbarmory/tamago/dma"
@@ -72,9 +74,6 @@ func Run(start func()) {
 		serialWriteString("RESULT: SERIAL_READY build=" + buildStamp + "\n")
 	}
 	fixTSCIfBroken()
-	if err := certs.InstallFallbackRoots(); err != nil {
-		fatal("install TLS roots: %v", err)
-	}
 
 	log.Printf("tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)
 
@@ -230,10 +229,28 @@ func Run(start func()) {
 
 	if bootMode == "serial" {
 		log.Printf("RESULT: NETWORK_READY ip=%v build=%s", lease.IP, buildStamp)
-		if start == nil {
-			fatal("ENA receive loop stopped: %v", <-runDone)
-			return
-		}
+	}
+
+	md := imds.New(imds.Options{EnableFallback: aws.FalseTernary})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	location, err := md.GetRegion(ctx, &imds.GetRegionInput{})
+	if err != nil {
+		cancel()
+		fatal("RESULT: RDS_ROOTS_FAIL build=%s: get EC2 region: %v", buildStamp, err)
+		return
+	}
+	region := location.Region
+	count, err := certs.InstallRegionalRoots(ctx, region)
+	cancel()
+	if err != nil {
+		fatal("RESULT: RDS_ROOTS_FAIL build=%s region=%s err=%v", buildStamp, region, err)
+		return
+	}
+	log.Printf("RESULT: RDS_ROOTS_OK build=%s region=%s roots=%d", buildStamp, region, count)
+
+	if bootMode == "serial" && start == nil {
+		fatal("ENA receive loop stopped: %v", <-runDone)
+		return
 	}
 
 	log.Printf("starting HTTP server on :80")
@@ -262,7 +279,7 @@ func Run(start func()) {
 		go func() {
 			if ssmService != "" {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				count, err := ssmenv.Load(ctx, ssmService)
+				count, err := ssmenv.Load(ctx, md, region, ssmService)
 				cancel()
 				if err != nil {
 					log.Printf("RESULT: SERVICE_CONFIG_FAIL build=%s err=%v", buildStamp, err)
