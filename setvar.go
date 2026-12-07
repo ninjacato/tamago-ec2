@@ -5,19 +5,11 @@
 
 package main
 
-// Minimal EFI_RUNTIME_SERVICES.SetVariable bridge.
-//
-// go-boot/uefi (as of v1.6.2) exposes GetVariable and
-// GetNextVariableName but not SetVariable. Rather than fork or vendor
-// the package, we reach in via go:linkname to the unexported helper
-// callService and write our own SetVariable wrapper, scoped to what
-// the EFIStore needs: writing the Tailscale state-store variables to
-// UEFI NVRAM so tsnet state persists across instance stop/start.
+// go-boot/uefi v1.6.2 exposes variable reads. This bridge calls the firmware's
+// SetVariable service with the name, vendor GUID, and attributes supplied by the caller.
 
 import (
 	"unsafe"
-
-	_ "unsafe" // for go:linkname
 
 	"github.com/usbarmory/go-boot/uefi"
 	"github.com/usbarmory/go-boot/uefi/x64"
