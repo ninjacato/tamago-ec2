@@ -13,8 +13,8 @@ TEXT ·outb(SB),NOSPLIT,$0-4
 	RET
 
 // func inb(port uint16) uint8
-TEXT ·inb(SB),NOSPLIT,$0-3
+TEXT ·inb(SB),NOSPLIT,$0-9
 	MOVW  port+0(FP), DX
 	INB
-	MOVB  AX, ret+2(FP)
+	MOVB  AX, ret+8(FP)
 	RET
