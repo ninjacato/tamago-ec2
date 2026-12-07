@@ -62,12 +62,19 @@ func main() {
 	_ = x64.UEFI.Boot.SetWatchdogTimer(0)
 	if bootMode == "serial" {
 		serialWriteString("RESULT: SERIAL_READY build=" + buildStamp + "\n")
-		halt()
-		return
 	}
 	fixTSCIfBroken()
 
 	log.Printf("tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)
+
+	dev := ena.Find()
+	if dev == nil {
+		if bootMode == "serial" {
+			halt() // The local QEMU serial demo has no NIC.
+			return
+		}
+		fatal("no ENA device found")
+	}
 
 	// Allocate DMA memory above 4 GiB via UEFI.
 	// We try AllocateAddress at 0x1_0000_0000 (4 GiB); if that fails
@@ -90,10 +97,6 @@ func main() {
 		log.Printf("DMA region: 0x%x (%d bytes)", highDMA, dmaBytes)
 	}
 
-	dev := ena.Find()
-	if dev == nil {
-		fatal("no ENA device found")
-	}
 	log.Printf("found ENA: PCI %04x:%04x slot=%d",
 		dev.PCI.Vendor, dev.PCI.Device, dev.PCI.Slot)
 
@@ -205,6 +208,11 @@ func main() {
 		log.Printf("RESULT: NETSTACK_FAIL err=%v", err)
 		ena.RingLog.Flush(func(s string) { log.Printf("[r] %s", s) })
 		fatal("netstack failed")
+	}
+	if bootMode == "serial" {
+		log.Printf("RESULT: NETWORK_READY ip=%v build=%s", lease.IP, buildStamp)
+		fatal("ENA receive loop stopped: %v", <-runDone)
+		return
 	}
 	net.SocketFunc = iface.Socket
 	dns := lease.DNS
