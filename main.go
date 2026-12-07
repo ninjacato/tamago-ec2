@@ -54,10 +54,17 @@ func fixTSCIfBroken() {
 		mult, x64.AMD64.TimerMultiplier, assumedTSCHzUnderTCG)
 }
 
+var bootMode = "http"
+
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	log.SetOutput(os.Stdout)
 	_ = x64.UEFI.Boot.SetWatchdogTimer(0)
+	if bootMode == "serial" {
+		serialWriteString("RESULT: SERIAL_READY build=" + buildStamp + "\n")
+		halt()
+		return
+	}
 	fixTSCIfBroken()
 
 	log.Printf("tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)

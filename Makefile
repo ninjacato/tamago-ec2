@@ -23,12 +23,23 @@ IMG_SIZE_MB   ?= 64
 TAMAGO        ?= /home/ubuntu/src/github.com/usbarmory/tamago-go/bin/go
 OBJCOPY       ?= $(shell command -v objcopy 2>/dev/null || command -v gobjcopy 2>/dev/null)
 
-EFI_BIN  := $(NAME).efi
-ELF_BIN  := $(NAME)
-IMG      := $(NAME).img
+MODE ?= http
+ifeq ($(MODE),serial)
+SUFFIX := -serial
+READY_MARKER := RESULT: SERIAL_READY build=
+else ifeq ($(MODE),http)
+SUFFIX :=
+READY_MARKER := RESULT: HTTP_READY url=
+else
+$(error unsupported MODE=$(MODE))
+endif
+
+EFI_BIN  := $(NAME)$(SUFFIX).efi
+ELF_BIN  := $(NAME)$(SUFFIX)
+IMG      := $(NAME)$(SUFFIX).img
 
 UEFI_TAGS    := linkcpuinit,linkramsize,linkramstart,linkprintk
-UEFI_LDFLAGS := -s -w -E cpuinit -T 0x10010000 -R 0x1000
+UEFI_LDFLAGS := -X main.bootMode=$(MODE) -s -w -E cpuinit -T 0x10010000 -R 0x1000
 GOENV := GOTOOLCHAIN=local GOOS=tamago GOOSPKG=github.com/usbarmory/tamago GOARCH=amd64
 
 # AWS commands all carry --region to avoid depending on ambient default.
@@ -36,9 +47,9 @@ AWS := aws --region $(REGION)
 
 # State files written by sub-targets so successive `make ...` invocations
 # can resume without redoing earlier steps.
-SNAPSHOT_ID_FILE := .snapshot-id
-AMI_ID_FILE      := .ami-id
-INSTANCE_ID_FILE := .instance-id
+SNAPSHOT_ID_FILE := .snapshot-id$(SUFFIX)
+AMI_ID_FILE      := .ami-id$(SUFFIX)
+INSTANCE_ID_FILE := .instance-id$(SUFFIX)
 
 .PHONY: all efi img upload snapshot ami boot tail terminate deregister clean help
 
@@ -63,7 +74,7 @@ help:
 
 efi: $(EFI_BIN)
 
-$(ELF_BIN): *.go *.s dhcp/*.go go.mod go.sum
+$(ELF_BIN): *.go *.s dhcp/*.go Makefile go.mod go.sum
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
 	    -ldflags "$(UEFI_LDFLAGS) -X main.buildStamp=$$(date -u +%Y%m%dT%H%M%SZ)" \
@@ -87,6 +98,22 @@ $(EFI_BIN): $(ELF_BIN)
 	    $(ELF_BIN) $(EFI_BIN)
 	printf '\046\002' | dd of=$(EFI_BIN) bs=1 seek=150 count=2 conv=notrunc 2>/dev/null
 	@ls -lh $(EFI_BIN)
+
+# The same serial disk is used by QEMU and the EC2 import pipeline.
+.PHONY: serial-img qemu-serial
+serial-img:
+	$(MAKE) MODE=serial img
+
+QEMU_ACCEL ?= kvm
+OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+
+qemu-serial: serial-img
+	qemu-system-x86_64 -machine q35 -cpu qemu64,+rdrand -accel $(QEMU_ACCEL) -smp 1 -m 1G \
+	    -drive if=pflash,format=raw,readonly=on,file="$(OVMF_CODE)" \
+	    -drive if=pflash,format=raw,snapshot=on,file="$(OVMF_VARS)" \
+	    -drive format=raw,snapshot=on,file="$(NAME)-serial.img" \
+	    -nic none -display none -serial stdio -monitor none
 
 # -- disk image -------------------------------------------------------
 
@@ -156,7 +183,7 @@ $(AMI_ID_FILE): $(SNAPSHOT_ID_FILE)
 	 stamp=$$(date -u +%Y%m%dT%H%M%SZ); \
 	 echo "registering AMI from $$snap..."; \
 	 ami_id=$$($(AWS) ec2 register-image \
-	    --name "$(NAME)-$$stamp" \
+	    --name "$(NAME)$(SUFFIX)-$$stamp" \
 	    --architecture x86_64 \
 	    --root-device-name /dev/sda \
 	    --ena-support \
@@ -188,7 +215,7 @@ $(INSTANCE_ID_FILE): $(AMI_ID_FILE)
 tail: $(INSTANCE_ID_FILE)
 	@id=$$(cat $(INSTANCE_ID_FILE)); \
 	 echo "tailing console for $$id (Ctrl-C to stop; the instance stays up)"; \
-	 echo "waiting for HTTP listener..."; \
+	 echo "waiting for $(READY_MARKER)..."; \
 	 prev_len=0; \
 	 while :; do \
 	    out=$$($(AWS) ec2 get-console-output --instance-id $$id --latest --query Output --output text 2>/dev/null || true); \
@@ -197,7 +224,7 @@ tail: $(INSTANCE_ID_FILE)
 	        echo "$$out" | tail -c +$$((prev_len + 1)); \
 	        prev_len=$$new_len; \
 	    fi; \
-	    if printf '%s\n' "$$out" | grep -Fq 'RESULT: HTTP_READY url='; then \
+	    if printf '%s\n' "$$out" | grep -Fq '$(READY_MARKER)'; then \
 	        exit 0; \
 	    fi; \
 	    sleep 10; \

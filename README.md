@@ -44,6 +44,26 @@ listener. Restrict inbound TCP port 80 in the instance security group to
 trusted diagnostic clients. To check reachability, run `curl -f http://<private-ip>/`
 from one of those clients.
 
+## Serial boot demo
+
+Set `TAMAGO` to the absolute path of your TamaGo compiler. On Ubuntu install
+`qemu-system-x86` and `ovmf` alongside the image prerequisites. Run:
+
+```sh
+make serial-img
+make qemu-serial
+```
+
+QEMU uses KVM, Q35, OVMF, one vCPU, COM1, and no NIC. The demo prints
+`RESULT: SERIAL_READY build=<UTC build stamp>` on COM1 before any network
+setup, then idles. Press Ctrl-C to stop QEMU. For software emulation use
+`make qemu-serial QEMU_ACCEL=tcg`.
+
+To check EC2, run `make MODE=serial all BUCKET=your-s3-bucket` using the
+same build directory. This imports the same `tamago-ec2-serial.img` and
+waits for the serial marker. Compare its build stamp with QEMU's. Run
+`make MODE=serial terminate` and `make MODE=serial deregister` for cleanup.
+
 ## Variables
 
 | Variable        | Default                                                    | Notes                                                |

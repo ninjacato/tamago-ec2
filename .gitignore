@@ -12,3 +12,10 @@
 /tailscale-tamago-ec2
 /tailscale-tamago-ec2.efi
 /tailscale-tamago-ec2.img
+
+/tamago-ec2-serial
+/tamago-ec2-serial.efi
+/tamago-ec2-serial.img
+/.snapshot-id-serial
+/.ami-id-serial
+/.instance-id-serial
