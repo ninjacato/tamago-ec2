@@ -63,7 +63,27 @@ func setPTEUncached(addr uintptr) (oldEntry, newEntry uint64) {
 	if level == 1 {
 		patBit = 1 << 7
 	}
-	newEntry = (oldEntry &^ (ptePCD | ptePWT | patBit)) | patBit
+	// Select a UC entry from the actual IA32_PAT, which is also copied
+	// to each AP. On the architectural default, PAT slot 4 is WB.
+	pat := readMSR(0x277)
+	for slot := uint(0); slot < 8; slot++ {
+		if byte(pat>>(slot*8)) == 0 {
+			newEntry = oldEntry &^ (ptePCD | ptePWT | patBit)
+			if slot&1 != 0 {
+				newEntry |= ptePWT
+			}
+			if slot&2 != 0 {
+				newEntry |= ptePCD
+			}
+			if slot&4 != 0 {
+				newEntry |= patBit
+			}
+			break
+		}
+	}
+	if newEntry == 0 {
+		return oldEntry, oldEntry
+	}
 	x64.AMD64.SetWriteProtect(false)
 	*(*uint64)(unsafe.Pointer(uintptr(pteAddr))) = newEntry
 	x64.AMD64.SetWriteProtect(true)

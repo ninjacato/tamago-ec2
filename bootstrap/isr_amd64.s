@@ -77,3 +77,10 @@ TEXT ·cli(SB),NOSPLIT|NOFRAME,$0
 TEXT ·sti(SB),NOSPLIT|NOFRAME,$0
 	STI
 	RET
+
+TEXT ·spuriousAddr(SB),NOSPLIT,$0-8
+	MOVQ $spurious<>(SB),AX
+	MOVQ AX,ret+0(FP)
+	RET
+TEXT spurious<>(SB),NOSPLIT|NOFRAME,$0
+	IRETQ

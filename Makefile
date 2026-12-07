@@ -85,7 +85,7 @@ help:
 
 efi: $(EFI_BIN)
 
-$(ELF_BIN): internal/ssmenv/*.go certs/*.go certs/amazon-root-ca-1.pem *.go bootstrap/*.go bootstrap/*.s dhcp/*.go Makefile go.mod go.sum
+$(ELF_BIN): smp/*.go smp/*.s internal/ssmenv/*.go certs/*.go certs/amazon-root-ca-1.pem *.go bootstrap/*.go bootstrap/*.s dhcp/*.go Makefile go.mod go.sum
 	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
 	    -ldflags "$(UEFI_LDFLAGS) -X $(BOOT_PKG).buildStamp=$(BUILD_STAMP)" \

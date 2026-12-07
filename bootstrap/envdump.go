@@ -26,7 +26,10 @@ func maskAllLAPICLVT() {
 		write32(lapicBase+off, v|(1<<16))
 	}
 	// Disarm TSC-deadline too — writing 0 disables it.
-	writeMSR(0x6e0, 0)
+	_, _, features, _ := cpuidLeaf(1)
+	if features&(1<<24) != 0 {
+		writeMSR(0x6e0, 0)
+	}
 }
 
 // writeMSR is implemented in envdump_amd64.s.

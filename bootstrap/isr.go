@@ -8,9 +8,8 @@ package bootstrap
 import (
 	"encoding/binary"
 	"log"
+	"sync/atomic"
 	"unsafe"
-
-	"github.com/usbarmory/tamago/dma"
 )
 
 // isrTrampoline is the native ISR implementation (asm).
@@ -29,12 +28,13 @@ var (
 // idtPointer is what we pass to LIDT: a 10-byte struct of
 // { u16 limit, u64 base }. We pack it manually.
 var idtPointer [10]byte
+var idtStorage [4096 + 15]byte
 
 // idt_lidt is defined in isr_amd64.s and loads IDT from idtPointer.
 func idt_lidt(ptr uintptr)
 
 // installMSIXIDT builds an IDT, LIDTs it, masks the legacy 8259 PIC,
-// and enables interrupts. Safe to call multiple times — idempotent.
+// and leaves interrupts disabled until all interrupt sources are configured.
 func installMSIXIDT() {
 	if idtLoaded {
 		return
@@ -46,22 +46,10 @@ func installMSIXIDT() {
 	const entrySize = 16
 	const totalBytes = entries * entrySize
 
-	// Reserve 4 KiB in the main DMA region for the IDT.
-	// dma.Reserve hands back page-aligned writable memory; idtAddr
-	// below is the physical (identity-mapped) address we'll LIDT.
-	addr, buf := dma.Reserve(totalBytes, 4096)
-	if addr == 0 {
-		log.Printf("isr: dma.Reserve for IDT failed")
-		return
-	}
-
-	// Zero the whole table.
-	// Vectors 0..31 will hit a zeroed gate, which is a present=0 entry
-	// (triple-fault on exception) — but if we hit an exception we're
-	// broken anyway.
-	for i := range buf {
-		buf[i] = 0
-	}
+	// IDTR is CPU-local. The table is static, aligned, and does not use ENA DMA.
+	addr := (uintptr(unsafe.Pointer(&idtStorage[0])) + 15) &^ uintptr(15)
+	offset := addr - uintptr(unsafe.Pointer(&idtStorage[0]))
+	buf := idtStorage[offset : offset+totalBytes]
 
 	// Populate vectors 32..254 with a gate pointing at isrTrampoline.
 	// Gate descriptor layout (Intel SDM Vol 3A §6.14.1):
@@ -80,7 +68,10 @@ func installMSIXIDT() {
 	// keeps us in the same code segment.
 	cs := readCS()
 
-	for v := 32; v < entries-1; v++ { // 32..254; 255 reserved
+	for v := 32; v < entries; v++ { // includes the LAPIC spurious vector
+		if v == 255 {
+			isrAddrVal = uint64(spuriousAddr())
+		} // spurious IRQs have no in-service bit to acknowledge
 		entry := buf[v*entrySize : (v+1)*entrySize]
 		binary.LittleEndian.PutUint16(entry[0:], uint16(isrAddrVal))
 		binary.LittleEndian.PutUint16(entry[2:], cs)
@@ -100,8 +91,6 @@ func installMSIXIDT() {
 
 	idt_lidt(uintptr(unsafe.Pointer(&idtPointer[0])))
 	idtLoaded = true
-	sti()
-	log.Printf("isr: IDT loaded, interrupts enabled")
 }
 
 // setLAPICSpuriousVector sets the LAPIC SVR spurious-interrupt vector
@@ -123,6 +112,7 @@ func readCS() uint16
 // isrTrampolineAddr returns the raw address of the asm isrTrampoline
 // entry point (for IDT gate installation).
 func isrTrampolineAddr() uintptr
+func spuriousAddr() uintptr
 
 // maskPIC masks every IRQ at both 8259 PICs.
 // Must be called before enabling interrupts, otherwise UEFI-era legacy
@@ -160,5 +150,5 @@ var isrHits uint64
 
 // isrHitsCount returns the number of interrupts serviced so far.
 func isrHitsCount() uint64 {
-	return isrHits
+	return atomic.LoadUint64(&isrHits)
 }

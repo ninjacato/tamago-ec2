@@ -18,6 +18,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -38,6 +39,7 @@ import (
 	"github.com/ninjacato/tamago-ec2/certs"
 	"github.com/ninjacato/tamago-ec2/dhcp"
 	"github.com/ninjacato/tamago-ec2/internal/ssmenv"
+	"github.com/ninjacato/tamago-ec2/smp"
 )
 
 // assumedTSCHzUnderTCG is the TSC frequency to assume when running
@@ -78,49 +80,34 @@ func Run(start func()) {
 	log.Printf("tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)
 
 	dev := ena.Find()
+	if dev != nil {
+		reserveDMA()
+	}
+	runtimeWrite = writeCOM1
+	var memoryMap *uefi.MemoryMap
+	var pciRows string
+	online, err := smp.StartWithBSPSetup(func(finalMap *uefi.MemoryMap) error {
+		memoryMap = finalMap
+		if dev != nil {
+			if err := setupENABars(dev); err != nil {
+				return err
+			}
+		}
+		pciRows = pciStatusRows()
+		setupBSPInterrupts()
+		return nil
+	})
+	if err != nil {
+		fatal("RESULT: SMP_FAIL build=%s err=%v", buildStamp, err)
+		return
+	}
+	log.Printf("RESULT: SMP_READY build=%s online=%d gomaxprocs=%d", buildStamp, online, runtime.GOMAXPROCS(0))
 	if dev == nil {
-		if bootMode == "serial" {
-			halt() // The local QEMU serial demo has no NIC.
-			return
+		if bootMode != "serial" {
+			fatal("no ENA device found")
 		}
-		fatal("no ENA device found")
-	}
-
-	// Allocate DMA memory above 4 GiB via UEFI.
-	// We try AllocateAddress at 0x1_0000_0000 (4 GiB); if that fails
-	// (address in use), fall back to the heap-based allocator.
-	const dmaBytes = 4 * 1024 * 1024
-	highDMA := uint64(0x1_00000000)
-	if err := x64.UEFI.Boot.AllocatePages(
-		uefi.AllocateAddress, uefi.EfiLoaderData,
-		dmaBytes, highDMA,
-	); err != nil {
-		log.Printf("high DMA alloc at 0x%x failed (%v); falling back to heap DMA", highDMA, err)
-		if err2 := x64.AllocateDMA(dmaBytes); err2 != nil {
-			fatal("AllocateDMA: %v", err2)
-		}
-		log.Printf("DMA region: heap-based (below 4 GiB)")
-	} else {
-		if err := dma.Init(uint(highDMA), dmaBytes); err != nil {
-			fatal("dma.Init(0x%x, %d): %v", highDMA, dmaBytes, err)
-		}
-		log.Printf("DMA region: 0x%x (%d bytes)", highDMA, dmaBytes)
-	}
-
-	log.Printf("found ENA: PCI %04x:%04x slot=%d",
-		dev.PCI.Vendor, dev.PCI.Device, dev.PCI.Slot)
-
-	dev.EnableBusMaster()
-	if vecs := dev.EnableMSIX(); vecs > 0 {
-		log.Printf("MSI-X enabled (%d vectors)", vecs)
-	} else {
-		log.Printf("no MSI-X capability found")
-	}
-
-	// MTRR already covers BAR0 as UC on c5n; PTE fix is belt-and-suspenders.
-	setPTEUncached(dev.BaseAddr())
-	if _, _, tableAddr := dev.MSIXTableBase(); tableAddr != 0 {
-		setPTEUncached(uintptr(tableAddr))
+		halt()
+		return
 	}
 
 	// Initialize readless MMIO BEFORE any register reads. The ENA
@@ -157,20 +144,6 @@ func Run(start func()) {
 	}
 	dev.SetMTU(1500)
 	log.Printf("init done")
-
-	// Install our own IDT, enable LAPIC, mask all sources of stray
-	// interrupts, and set the spurious vector.
-	installMSIXIDT()
-	maskAllIOAPIC()
-	x64.AMD64.LAPIC.Enable()
-	// UEFI leaves LVT_LINT0 unmasked in ExtINT mode and LVT_LINT1 in
-	// NMI mode. PIC is already masked so LINT0 has no source, but
-	// belt-and-suspenders: mask every LVT entry to stop any surprise
-	// interrupt delivery from UEFI-era hardware.
-	maskAllLAPICLVT()
-	log.Printf("LAPIC enabled id=%d ver=0x%x",
-		x64.AMD64.LAPIC.ID(), x64.AMD64.LAPIC.Version())
-	setLAPICSpuriousVector()
 
 	nic, err := ena.NewNIC(dev, ena.NICConfig{
 		RxDepth:   64,
@@ -272,7 +245,7 @@ func Run(start func()) {
 	mux.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
 	mux.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		serveStatusPage(w, r, dev, nic, mac, lease)
+		serveStatusPage(w, r, dev, memoryMap, pciRows, mac, lease)
 	})
 	log.Printf("RESULT: HTTP_READY url=http://%v:80/", lease.IP)
 	if start != nil {
@@ -292,6 +265,63 @@ func Run(start func()) {
 		}()
 	}
 	fatal("HTTP server stopped: %v", http.Serve(ln, mux))
+}
+
+func reserveDMA() {
+	// Allocate DMA memory above 4 GiB via UEFI.
+	// We try AllocateAddress at 0x1_0000_0000 (4 GiB); if that fails
+	// (address in use), fall back to the heap-based allocator.
+	const dmaBytes = 4 * 1024 * 1024
+	highDMA := uint64(0x1_00000000)
+	if err := x64.UEFI.Boot.AllocatePages(
+		uefi.AllocateAddress, uefi.EfiLoaderData,
+		dmaBytes, highDMA,
+	); err != nil {
+		log.Printf("high DMA alloc at 0x%x failed (%v); falling back to heap DMA", highDMA, err)
+		if err2 := x64.AllocateDMA(dmaBytes); err2 != nil {
+			fatal("AllocateDMA: %v", err2)
+		}
+		log.Printf("DMA region: heap-based (below 4 GiB)")
+	} else {
+		if err := dma.Init(uint(highDMA), dmaBytes); err != nil {
+			fatal("dma.Init(0x%x, %d): %v", highDMA, dmaBytes, err)
+		}
+		log.Printf("DMA region: 0x%x (%d bytes)", highDMA, dmaBytes)
+	}
+}
+
+// Setup runs after the firmware has released ENA and before the APs start.
+// The pinned ENA MSI-X implementation addresses APIC ID zero explicitly.
+func setupENABars(dev *ena.Device) error {
+	if smp.ProcessorID() != 0 {
+		return fmt.Errorf("ENA MSI-X requires BSP APIC ID 0")
+	}
+	log.Printf("found ENA: PCI %04x:%04x slot=%d",
+		dev.PCI.Vendor, dev.PCI.Device, dev.PCI.Slot)
+
+	dev.EnableBusMaster()
+	if vecs := dev.EnableMSIX(); vecs > 0 {
+		log.Printf("MSI-X enabled (%d vectors)", vecs)
+	} else {
+		log.Printf("no MSI-X capability found")
+	}
+
+	// MTRR already covers BAR0 as UC on c5n; PTE fix is belt-and-suspenders.
+	setPTEUncached(dev.BaseAddr())
+	if _, _, tableAddr := dev.MSIXTableBase(); tableAddr != 0 {
+		setPTEUncached(uintptr(tableAddr))
+	}
+
+	return nil
+}
+
+func setupBSPInterrupts() {
+	installMSIXIDT()
+	maskAllIOAPIC()
+	x64.AMD64.LAPIC.Enable()
+	maskAllLAPICLVT()
+	setLAPICSpuriousVector()
+	sti()
 }
 
 func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vnet.Interface, error) {
@@ -409,7 +439,19 @@ func halt() {
 	}
 }
 
-func serveStatusPage(w http.ResponseWriter, r *http.Request, dev *ena.Device, nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) {
+func pciStatusRows() string {
+	var rows strings.Builder
+	for _, d := range pci.Devices(0) {
+		class := d.Read(0, 0x08) >> 16
+		bar0 := d.BaseAddress(0)
+		bar2 := d.BaseAddress(2)
+		fmt.Fprintf(&rows, "<tr><td>%d</td><td>%04x</td><td>%04x</td><td>%04x</td><td>0x%x</td><td>0x%x</td></tr>",
+			d.Slot, d.Vendor, d.Device, class, bar0, bar2)
+	}
+	return rows.String()
+}
+
+func serveStatusPage(w http.ResponseWriter, r *http.Request, dev *ena.Device, memMap *uefi.MemoryMap, pciRows string, mac net.HardwareAddr, lease *dhcp.Lease) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	p := func(f string, a ...any) { fmt.Fprintf(w, f, a...) }
 
@@ -506,40 +548,29 @@ func serveStatusPage(w http.ResponseWriter, r *http.Request, dev *ena.Device, ni
 	p("<h2>PCI Bus 0 Devices</h2>")
 	p("<table>")
 	p("<tr><th>Slot</th><th>Vendor</th><th>Device</th><th>Class</th><th>BAR0</th><th>BAR2</th></tr>")
-	for _, d := range pci.Devices(0) {
-		class := d.Read(0, 0x08) >> 16
-		bar0 := d.BaseAddress(0)
-		bar2 := d.BaseAddress(2)
-		p("<tr><td>%d</td><td>%04x</td><td>%04x</td><td>%04x</td><td>0x%x</td><td>0x%x</td></tr>",
-			d.Slot, d.Vendor, d.Device, class, bar0, bar2)
-	}
+	p("%s", pciRows)
 	p("</table>")
 
 	// UEFI Memory Map
-	p("<h2>UEFI Memory Map</h2>")
-	memMap, err := x64.UEFI.Boot.GetMemoryMap()
-	if err != nil {
-		p("<p>GetMemoryMap error: %v</p>", err)
-	} else {
-		typeNames := map[uint32]string{
-			0: "Reserved", 1: "LoaderCode", 2: "LoaderData",
-			3: "BootSvcCode", 4: "BootSvcData", 5: "RuntimeCode",
-			6: "RuntimeData", 7: "Conventional", 8: "Unusable",
-			9: "ACPIReclaim", 10: "ACPINvs", 11: "MMIO",
-			12: "MMIOPortSpace", 13: "PalCode", 14: "Persistent",
-		}
-		p("<table>")
-		p("<tr><th>Type</th><th>Physical Start</th><th>Pages</th><th>Size</th><th>Attributes</th></tr>")
-		for _, d := range memMap.Descriptors {
-			tn := typeNames[d.Type]
-			if tn == "" {
-				tn = fmt.Sprintf("type(%d)", d.Type)
-			}
-			p("<tr><td>%s</td><td>0x%x</td><td>%d</td><td>%s</td><td>0x%x</td></tr>",
-				tn, d.PhysicalStart, d.NumberOfPages, humanSize(int(d.Size())), d.Attribute)
-		}
-		p("</table>")
+	p("<h2>UEFI Memory Map at Handoff</h2>")
+	typeNames := map[uint32]string{
+		0: "Reserved", 1: "LoaderCode", 2: "LoaderData",
+		3: "BootSvcCode", 4: "BootSvcData", 5: "RuntimeCode",
+		6: "RuntimeData", 7: "Conventional", 8: "Unusable",
+		9: "ACPIReclaim", 10: "ACPINvs", 11: "MMIO",
+		12: "MMIOPortSpace", 13: "PalCode", 14: "Persistent",
 	}
+	p("<table>")
+	p("<tr><th>Type</th><th>Physical Start</th><th>Pages</th><th>Size</th><th>Attributes</th></tr>")
+	for _, d := range memMap.Descriptors {
+		tn := typeNames[d.Type]
+		if tn == "" {
+			tn = fmt.Sprintf("type(%d)", d.Type)
+		}
+		p("<tr><td>%s</td><td>0x%x</td><td>%d</td><td>%s</td><td>0x%x</td></tr>",
+			tn, d.PhysicalStart, d.NumberOfPages, humanSize(int(d.Size())), d.Attribute)
+	}
+	p("</table>")
 
 	// LAPIC
 	p("<h2>LAPIC</h2>")

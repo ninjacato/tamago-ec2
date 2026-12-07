@@ -61,6 +61,20 @@ database hostname and `sslmode=verify-full`. Look for `RESULT: RDS_ROOTS_OK` on
 the serial console before HTTP or service startup. If region discovery or the
 bounded download fails, the guest logs `RESULT: RDS_ROOTS_FAIL` and halts.
 
+## Multicore boot
+
+Once the secondary CPUs acknowledge startup, the bootstrap installs the
+runtime thread hook and sets `GOMAXPROCS` to the online CPU count. The pinned
+toolchain records `runtime.NumCPU()` before CPU discovery, so it reports one.
+
+The networking bootstrap reserves ENA DMA before handoff. After exiting Boot
+Services, it configures the network BARs and interrupt controller on the boot
+CPU before enabling additional Go workers. Runtime and application output goes
+to COM1. The status page uses the memory map captured at handoff. Look for
+`RESULT: SMP_READY` followed by DHCP and HTTP readiness for the same boot.
+The ENA path currently targets xAPIC with boot APIC ID zero. Firmware can
+supply enabled CPU IDs through EFI MP Services or the ACPI MADT.
+
 ## Serial boot demo
 
 Set `TAMAGO` to the absolute path of your TamaGo compiler. On Ubuntu install

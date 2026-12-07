@@ -8,7 +8,7 @@ replace github.com/usbarmory/go-boot => github.com/ninjacato/go-boot v0.0.0-2026
 // The ENA driver lives in soc/amazon/ena under the github.com/usbarmory/tamago
 // import path. The fork at github.com/ninjacato/tamago tracks an "ena" branch
 // that has the driver; the replace below pins that exact commit.
-replace github.com/usbarmory/tamago => github.com/ninjacato/tamago v0.0.0-20260509222419-788b8691491f
+replace github.com/usbarmory/tamago => github.com/ninjacato/tamago v0.0.0-20261207150512-352e5d148b8d
 
 // The insomniacslk/dhcp library does not ship a GOOS=tamago build of its
 // `interfaces` subpackage. The vendored shim here provides a tamago build

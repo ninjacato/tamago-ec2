@@ -5,6 +5,16 @@
 
 package bootstrap
 
+import "unsafe"
+
+// The pinned Go runtime routes stdout, stderr and panic output through write.
+// Install this hook on the BSP before silencing EFI ConOut.
+//
+//go:linkname runtimeWrite runtime.overrideWrite
+var runtimeWrite func(uintptr, unsafe.Pointer, int32) int32
+
+func writeCOM1(fd uintptr, data unsafe.Pointer, count int32) int32
+
 // Minimal 16550 UART driver at I/O port 0x3f8 (COM1).
 // EC2's Nitro firmware emulates a standard 16550 there; UEFI's ConOut
 // writes to the same port on our headless boot, which is how
