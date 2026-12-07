@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
+	"github.com/ninjacato/tamago-ec2/certs"
 	"github.com/ninjacato/tamago-ec2/dhcp"
 )
 
@@ -66,6 +67,9 @@ func Run(start func()) {
 		serialWriteString("RESULT: SERIAL_READY build=" + buildStamp + "\n")
 	}
 	fixTSCIfBroken()
+	if err := certs.InstallFallbackRoots(); err != nil {
+		fatal("install TLS roots: %v", err)
+	}
 
 	log.Printf("tamago-ec2: %s/%s %s build=%s", runtime.GOOS, runtime.GOARCH, runtime.Version(), buildStamp)
 
