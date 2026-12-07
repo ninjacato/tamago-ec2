@@ -55,6 +55,7 @@ func fixTSCIfBroken() {
 }
 
 var bootMode = "http"
+var networkService func()
 
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -209,11 +210,6 @@ func main() {
 		ena.RingLog.Flush(func(s string) { log.Printf("[r] %s", s) })
 		fatal("netstack failed")
 	}
-	if bootMode == "serial" {
-		log.Printf("RESULT: NETWORK_READY ip=%v build=%s", lease.IP, buildStamp)
-		fatal("ENA receive loop stopped: %v", <-runDone)
-		return
-	}
 	net.SocketFunc = iface.Socket
 	dns := lease.DNS
 	if !dns.IsValid() {
@@ -221,6 +217,14 @@ func main() {
 	}
 	net.SetDefaultNS([]string{net.JoinHostPort(dns.String(), "53")})
 	log.Printf("netstack ready: dns=%v", dns)
+
+	if bootMode == "serial" {
+		log.Printf("RESULT: NETWORK_READY ip=%v build=%s", lease.IP, buildStamp)
+		if networkService == nil {
+			fatal("ENA receive loop stopped: %v", <-runDone)
+			return
+		}
+	}
 
 	log.Printf("starting HTTP server on :80")
 	ln, err := net.Listen("tcp", ":80")
@@ -244,6 +248,9 @@ func main() {
 		serveStatusPage(w, r, dev, nic, mac, lease)
 	})
 	log.Printf("RESULT: HTTP_READY url=http://%v:80/", lease.IP)
+	if networkService != nil {
+		go networkService()
+	}
 	fatal("HTTP server stopped: %v", http.Serve(ln, mux))
 }
 
