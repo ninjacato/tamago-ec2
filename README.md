@@ -85,7 +85,7 @@ but make sure to clean up if you stop iterating.
 | `Makefile`            | Build + AMI + boot + tail pipeline.                          |
 
 The ENA driver itself lives upstream at
-[`github.com/bradfitz/tamago` (branch `ena`)](https://github.com/bradfitz/tamago/tree/ena),
+[`github.com/ninjacato/tamago` (branch `ena`)](https://github.com/ninjacato/tamago/tree/ena),
 in `soc/amazon/ena/`. A `replace` in `go.mod` pins that fork; the
 intent is to upstream to `github.com/usbarmory/tamago` and drop the
 replace.
