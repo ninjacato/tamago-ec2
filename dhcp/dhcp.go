@@ -58,6 +58,7 @@ type Lease struct {
 	Gateway netip.Addr
 	DNS     netip.Addr
 	Server  netip.Addr
+	MTU     int // interface MTU (option 26), 0 if the server sent none
 }
 
 func leaseFromPacket(p *dhcpv4.DHCPv4) Lease {
@@ -78,6 +79,9 @@ func leaseFromPacket(p *dhcpv4.DHCPv4) Lease {
 		if a, ok := netip.AddrFromSlice(ds[0].To4()); ok {
 			l.DNS = a
 		}
+	}
+	if mtu, err := dhcpv4.GetUint16(dhcpv4.OptionInterfaceMTU, p.Options); err == nil {
+		l.MTU = int(mtu)
 	}
 	if s := p.ServerIdentifier(); s != nil {
 		if a, ok := netip.AddrFromSlice(s.To4()); ok {
@@ -133,6 +137,7 @@ func Run(dev RawEthDev, mac net.HardwareAddr, timeout time.Duration) (*Lease, er
 			dhcpv4.OptionSubnetMask,
 			dhcpv4.OptionRouter,
 			dhcpv4.OptionDomainNameServer,
+			dhcpv4.OptionInterfaceMTU,
 		),
 		dhcpv4.WithOption(dhcpv4.OptClientIdentifier(append([]byte{1}, mac...))),
 	)
@@ -172,6 +177,7 @@ func Run(dev RawEthDev, mac net.HardwareAddr, timeout time.Duration) (*Lease, er
 			dhcpv4.OptionSubnetMask,
 			dhcpv4.OptionRouter,
 			dhcpv4.OptionDomainNameServer,
+			dhcpv4.OptionInterfaceMTU,
 		),
 		dhcpv4.WithOption(dhcpv4.OptClientIdentifier(append([]byte{1}, mac...))),
 	)

@@ -18,6 +18,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,7 @@ import (
 	"github.com/ninjacato/tamago-ec2/certs"
 	"github.com/ninjacato/tamago-ec2/dhcp"
 	"github.com/ninjacato/tamago-ec2/internal/ssmenv"
+	"github.com/ninjacato/tamago-ec2/internal/tcpseg"
 	"github.com/ninjacato/tamago-ec2/smp"
 )
 
@@ -144,15 +146,26 @@ func Run(start func()) {
 	if sup, _, err := dev.GetAENQConfig(); err == nil {
 		dev.SetAENQConfig(ena.AENQGroupsDefault & sup)
 	}
-	dev.SetMTU(1500)
-	log.Printf("init done")
+	// The lease decides the MTU later; until then, and for DHCP itself,
+	// the standard one applies.
+	dev.SetMTU(standardMTU)
+	maxMTU := standardMTU
+	if n, err := strconv.Atoi(mtuLimit); err != nil || n < standardMTU {
+		fatal("invalid mtuLimit %q", mtuLimit)
+	} else if maxMTU = min(n, int(attr.MaxMTU)); maxMTU < standardMTU {
+		fatal("device maximum MTU is %d", attr.MaxMTU)
+	}
+	// One buffer per ring slot holds a whole frame in either direction.
+	bufSize := uint16((maxMTU + header.EthernetMinimumSize + 2047) &^ 2047)
+	log.Printf("init done; device max MTU %d, limit %d, buffers %d bytes", attr.MaxMTU, maxMTU, bufSize)
 
 	rxDepth, txDepth := ringDepths(dev)
 	log.Printf("ENA rings: rx=%d tx=%d", rxDepth, txDepth)
 	nic, err := ena.NewNIC(dev, ena.NICConfig{
 		RxDepth:      rxDepth,
 		TxDepth:      txDepth,
-		RxBufSize:    2048,
+		RxBufSize:    bufSize,
+		TxBufSize:    bufSize,
 		IOInterrupts: ioEvents,
 	})
 	if err != nil {
@@ -189,7 +202,20 @@ func Run(start func()) {
 	log.Printf("RESULT: DHCP_OK ip=%v/%d gw=%v dns=%v server=%v DEV_STS=0x%x",
 		lease.IP, lease.Prefix, lease.Gateway, lease.DNS, lease.Server, sts)
 
-	iface, err := bringUpNetstack(nic, mac, lease)
+	// EC2 announces 9001 in the lease; all traffic inside a VPC can use
+	// it. TCP peers elsewhere see it through the MSS and path-MTU
+	// discovery.
+	mtu := standardMTU
+	if lease.MTU >= standardMTU {
+		mtu = min(lease.MTU, maxMTU)
+	}
+	if err := dev.SetMTU(uint32(mtu)); err != nil {
+		log.Printf("SetMTU(%d): %v; staying at %d", mtu, err, standardMTU)
+		mtu = standardMTU
+	}
+	log.Printf("MTU %d (lease %d, limit %d)", mtu, lease.MTU, maxMTU)
+
+	iface, err := bringUpNetstack(nic, mac, lease, uint32(mtu))
 	if err != nil {
 		nic.Stop()
 		if runErr := <-runDone; runErr != nil {
@@ -200,6 +226,8 @@ func Run(start func()) {
 		fatal("netstack failed")
 	}
 	net.SocketFunc = iface.Socket
+	netDev.Store(dev)
+	netNIC.Store(nic)
 	dns := lease.DNS
 	if !dns.IsValid() {
 		dns = lease.Gateway
@@ -306,9 +334,10 @@ func reserveDMA() {
 	// Allocate DMA memory above 4 GiB via UEFI.
 	// We try AllocateAddress at 0x1_0000_0000 (4 GiB); if that fails
 	// (address in use), fall back to the heap-based allocator.
-	// Two rings of ringDepth 2 KiB packet buffers take 4 MiB; the rest
-	// covers the descriptor rings, admin queues and alignment.
-	const dmaBytes = 8 * 1024 * 1024
+	// Two rings of up to 1024 packet buffers, each large enough for a
+	// 9001-byte MTU frame (10 KiB), take 20 MiB; the rest covers the
+	// descriptor rings, admin queues and alignment.
+	const dmaBytes = 24 * 1024 * 1024
 	highDMA := uint64(0x1_00000000)
 	if err := x64.UEFI.Boot.AllocatePages(
 		uefi.AllocateAddress, uefi.EfiLoaderData,
@@ -362,7 +391,17 @@ func setupBSPInterrupts() {
 	sti()
 }
 
-func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vnet.Interface, error) {
+// standardMTU is the Ethernet IP MTU every path supports.
+const standardMTU = 1500
+
+// mtuLimit caps the MTU taken from the DHCP lease; EC2 offers 9001. Set it
+// with -ldflags "-X github.com/ninjacato/tamago-ec2/bootstrap.mtuLimit=1500"
+// to keep standard frames.
+var mtuLimit = "9001"
+
+// bringUpNetstack creates the stack on nic. mtu is the IP MTU, without the
+// Ethernet header.
+func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease, mtu uint32) (*vnet.Interface, error) {
 	s := stack.New(vnet.DefaultStackOptions)
 	iface := &vnet.Interface{Stack: s, NICID: vnet.NICID}
 
@@ -370,8 +409,18 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vn
 	if err != nil {
 		return nil, fmt.Errorf("ParseMACAddress %q: %w", mac, err)
 	}
-	link := channel.New(256, uint32(vnet.MTU), linkAddr)
+	link := channel.New(256, mtu, linkAddr)
 	link.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+	switch txSegmentation {
+	case "off":
+	case "stack":
+		link.SupportedGSOKind = stack.GVisorGSOSupported
+	case "link":
+		link.SupportedGSOKind = stack.HostGSOSupported
+	default:
+		return nil, fmt.Errorf("unknown txSegmentation %q", txSegmentation)
+	}
+	log.Printf("TCP transmit segmentation: %s", txSegmentation)
 	iface.Link = link
 
 	if tcpErr := s.CreateNIC(iface.NICID, link); tcpErr != nil {
@@ -414,15 +463,38 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vn
 		link.InjectInbound(proto, pkt)
 		pkt.DecRef()
 	})
-	link.AddNotify(&enaTxNotifier{link: link, nic: nic, srcMAC: mac})
+	notifier := &enaTxNotifier{link: link, nic: nic, srcMAC: mac}
+	notifier.queueFrame = func(headers []byte, payload [][]byte) bool {
+		if nic.QueueTxParts(headers, payload) {
+			notifier.queued = true
+		}
+		return true
+	}
+	link.AddNotify(notifier)
 	return iface, nil
 }
+
+// txSegmentation selects where a large TCP write is cut into frames. Set it
+// with -ldflags "-X github.com/ninjacato/tamago-ec2/bootstrap.txSegmentation=...".
+//
+//   - "off": the TCP sender produces one packet per frame.
+//   - "stack": the TCP sender works on segments of up to 32 KiB and splits
+//     them as it hands them to the IP layer (gVisor's software GSO).
+//   - "link": the stack hands down TCP packets of up to 32 KiB and
+//     WriteNotify cuts them into frames, so the stack's TCP, IP and link
+//     layers run once per large packet.
+var txSegmentation = "link"
 
 type enaTxNotifier struct {
 	link     *channel.Endpoint
 	nic      *ena.NIC
 	srcMAC   net.HardwareAddr
 	draining atomic.Bool
+
+	// Used only by the goroutine that holds draining.
+	seg        tcpseg.Segmenter
+	queued     bool
+	queueFrame func(headers []byte, payload [][]byte) bool
 }
 
 // WriteNotify runs in the sender's goroutine each time the stack queues a
@@ -431,18 +503,26 @@ type enaTxNotifier struct {
 // for that drainer rather than waiting on it.
 func (n *enaTxNotifier) WriteNotify() {
 	for n.draining.CompareAndSwap(false, true) {
-		queued := false
+		n.queued = false
 		for pkt := n.link.Read(); pkt != nil; pkt = n.link.Read() {
 			var eth [header.EthernetMinimumSize]byte
 			copy(eth[:6], pkt.EgressRoute.RemoteLinkAddress)
 			copy(eth[6:12], n.srcMAC)
 			binary.BigEndian.PutUint16(eth[12:], uint16(pkt.NetworkProtocolNumber))
-			if n.nic.QueueTxParts(eth[:], pkt.AsSlices()) {
-				queued = true
+			switch pkt.GSOOptions.Type {
+			case stack.GSOTCPv4, stack.GSOTCPv6:
+				// Only with txSegmentation "link": a TCP packet that
+				// may exceed one frame and whose checksum is ours to
+				// complete.
+				n.seg.Segment(pkt, eth[:], n.queueFrame)
+			default:
+				if n.nic.QueueTxParts(eth[:], pkt.AsSlices()) {
+					n.queued = true
+				}
 			}
 			pkt.DecRef()
 		}
-		if queued {
+		if n.queued {
 			n.nic.FlushTx()
 		}
 		n.draining.Store(false)

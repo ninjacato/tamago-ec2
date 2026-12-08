@@ -49,6 +49,11 @@ const (
 	maxIdleCPUs = 64
 )
 
+// idleNS is the time all CPUs together have spent with nothing to run:
+// halted, or in the scheduler looking for work. A CPU that polls a device in
+// a goroutine counts as busy.
+var idleNS uint64
+
 // idleCPU is the idle bookkeeping of one CPU, found by the g0 of its M. Ms are
 // never dropped on this runtime, so the g0 identifies the CPU for good.
 type idleCPU struct {
@@ -274,6 +279,10 @@ func idle(pollUntil int64) {
 	now := goos.Nanotime()
 	if now-c.lastCall > idleGapNS {
 		c.since = now
+	} else {
+		// Nothing ran since the last call: the scheduler was only
+		// looking for work.
+		atomic.AddUint64(&idleNS, uint64(now-c.lastCall))
 	}
 	c.lastCall = now
 	if c.bsp {
@@ -327,6 +336,7 @@ func idle(pollUntil int64) {
 	woken := atomic.SwapUint32(&haltState[slot], cpuAwake) == cpuWoken
 	deliverIOWake()
 	c.lastCall = goos.Nanotime()
+	atomic.AddUint64(&idleNS, uint64(c.lastCall-now))
 	if c.bsp {
 		bspIdleTSC = rdtsc()
 	}
