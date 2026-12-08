@@ -67,19 +67,7 @@ func installMSIXIDT() {
 	// flat 64-bit ring-0 descriptor, so reading CS and reusing it
 	// keeps us in the same code segment.
 	cs := readCS()
-
-	for v := 32; v < entries; v++ { // includes the LAPIC spurious vector
-		if v == 255 {
-			isrAddrVal = uint64(spuriousAddr())
-		} // spurious IRQs have no in-service bit to acknowledge
-		entry := buf[v*entrySize : (v+1)*entrySize]
-		binary.LittleEndian.PutUint16(entry[0:], uint16(isrAddrVal))
-		binary.LittleEndian.PutUint16(entry[2:], cs)
-		entry[4] = 0 // IST
-		entry[5] = 0x8e
-		binary.LittleEndian.PutUint16(entry[6:], uint16(isrAddrVal>>16))
-		binary.LittleEndian.PutUint32(entry[8:], uint32(isrAddrVal>>32))
-	}
+	fillIDT(buf, cs, 32, isrAddrVal)
 
 	idtBaseAddr = uint64(addr)
 	idtLimit = uint16(totalBytes - 1)

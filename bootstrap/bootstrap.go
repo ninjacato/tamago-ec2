@@ -103,6 +103,7 @@ func Run(start func()) {
 		return
 	}
 	log.Printf("RESULT: SMP_READY build=%s online=%d gomaxprocs=%d", buildStamp, online, runtime.GOMAXPROCS(0))
+	installIdle()
 	if dev == nil {
 		if bootMode != "serial" {
 			fatal("no ENA device found")
@@ -149,9 +150,10 @@ func Run(start func()) {
 	rxDepth, txDepth := ringDepths(dev)
 	log.Printf("ENA rings: rx=%d tx=%d", rxDepth, txDepth)
 	nic, err := ena.NewNIC(dev, ena.NICConfig{
-		RxDepth:   rxDepth,
-		TxDepth:   txDepth,
-		RxBufSize: 2048,
+		RxDepth:      rxDepth,
+		TxDepth:      txDepth,
+		RxBufSize:    2048,
+		IOInterrupts: ioEvents,
 	})
 	if err != nil {
 		fatal("NewNIC: %v", err)
@@ -356,6 +358,7 @@ func setupBSPInterrupts() {
 	x64.AMD64.LAPIC.Enable()
 	maskAllLAPICLVT()
 	setLAPICSpuriousVector()
+	setupIdleTimer()
 	sti()
 }
 
