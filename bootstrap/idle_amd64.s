@@ -54,11 +54,72 @@ TEXT ·apFaultAddr(SB),NOSPLIT,$0-8
 	MOVQ AX, ret+0(FP)
 	RET
 
+// func wakeHaltedCPUs()
+//
+// Sends idleWakeVector to every CPU that is halting or halted and has not
+// been sent one yet. Uses AX, BX, CX and DX. Interrupts are off while it
+// runs because the interrupt command register is written in two halves and
+// the ENA interrupt handler calls this too.
+TEXT ·wakeHaltedCPUs(SB),NOSPLIT|NOFRAME,$0
+	PUSHFQ
+	CLI
+	XORQ CX, CX
+wakeLoop:
+	CMPL CX, ·haltCount(SB)
+	JAE wakeDone
+	LEAQ ·haltState(SB), BX
+	MOVL $1, AX // cpuHalting
+	MOVL $2, DX // cpuWoken
+	LOCK
+	CMPXCHGL DX, (BX)(CX*4)
+	JNE wakeNext
+	LEAQ ·haltAPIC(SB), BX
+	MOVL (BX)(CX*4), DX
+	SHLL $24, DX
+	MOVQ $0xFEE00310, BX // interrupt command register, destination
+	MOVL DX, (BX)
+	MOVQ $0xFEE00300, BX // vector, fixed delivery; the write sends it
+	MOVL $0xF1, (BX)     // idleWakeVector
+wakeNext:
+	INCQ CX
+	JMP wakeLoop
+wakeDone:
+	POPFQ
+	RET
+
+// func rdtsc() uint64
+TEXT ·rdtsc(SB),NOSPLIT|NOFRAME,$0-8
+	RDTSC
+	SHLQ $32, DX
+	ORQ DX, AX
+	MOVQ AX, ret+0(FP)
+	RET
+
 // ENA TX and RX vectors: latch the pending flag for the idle hook, then
-// acknowledge like any other vector. A plain store leaves registers and
-// flags untouched.
+// acknowledge like any other vector. The CPU taking the interrupt delivers
+// the wakeup from its idle hook. If it has not been there for a while it is
+// busy running a goroutine, and a halted CPU is woken to deliver instead.
+// While halted it counts as idle, because the interrupt has just ended the
+// halt.
+// The interrupt frame restores the flags.
 TEXT ioTrampoline<>(SB),NOSPLIT|NOFRAME,$0
 	MOVL $1, ·ioPending(SB)
+	PUSHQ AX
+	PUSHQ DX
+	RDTSC
+	SHLQ $32, DX
+	ORQ DX, AX
+	SUBQ ·bspIdleTSC(SB), AX
+	CMPQ AX, ·idleGapTSC(SB)
+	JLE ioAck // signed: see bspHalted
+	PUSHQ BX
+	PUSHQ CX
+	CALL ·wakeHaltedCPUs(SB)
+	POPQ CX
+	POPQ BX
+ioAck:
+	POPQ DX
+	POPQ AX
 	JMP ·isrTrampoline(SB)
 
 TEXT ·ioTrampolineAddr(SB),NOSPLIT,$0-8
