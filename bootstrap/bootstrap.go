@@ -31,7 +31,6 @@ import (
 	"github.com/usbarmory/tamago/soc/amazon/ena"
 	"github.com/usbarmory/tamago/soc/intel/pci"
 	vnet "github.com/usbarmory/virtio-net"
-	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -167,6 +166,8 @@ func Run(start func()) {
 		RxBufSize:    bufSize,
 		TxBufSize:    bufSize,
 		IOInterrupts: ioEvents,
+		RxIntrDelay:  intrDelay("rxIntrDelay", rxIntrDelay),
+		TxIntrDelay:  intrDelay("txIntrDelay", txIntrDelay),
 	})
 	if err != nil {
 		fatal("NewNIC: %v", err)
@@ -448,21 +449,10 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease, mtu 
 		return nil, fmt.Errorf("EnableICMP: %w", err)
 	}
 
-	// MakeWithData copies the payload and Push reserves stack-owned header space,
-	// so the NIC can reuse the DMA frame as soon as this callback returns.
-	nic.SetBorrowedRxHandler(func(frame []byte) {
-		if len(frame) < 14 {
-			return
-		}
-		proto := tcpip.NetworkProtocolNumber(binary.BigEndian.Uint16(frame[12:14]))
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			ReserveHeaderBytes: 14,
-			Payload:            buffer.MakeWithData(frame[14:]),
-		})
-		copy(pkt.LinkHeader().Push(14), frame[:14])
-		link.InjectInbound(proto, pkt)
-		pkt.DecRef()
-	})
+	if err := attachReceive(nic, link); err != nil {
+		return nil, err
+	}
+	log.Printf("TCP receive coalescing: %s", rxCoalesce)
 	notifier := &enaTxNotifier{link: link, nic: nic, srcMAC: mac}
 	notifier.queueFrame = func(headers []byte, payload [][]byte) bool {
 		if nic.QueueTxParts(headers, payload) {
