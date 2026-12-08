@@ -8,7 +8,7 @@ replace github.com/usbarmory/go-boot => github.com/ninjacato/go-boot v0.0.0-2026
 // The ENA driver lives in soc/amazon/ena under the github.com/usbarmory/tamago
 // import path. The fork at github.com/ninjacato/tamago tracks an "ena" branch
 // that has the driver; the replace below pins that exact commit.
-replace github.com/usbarmory/tamago => github.com/ninjacato/tamago v0.0.0-20261207172438-7d875e559c1a
+replace github.com/usbarmory/tamago => github.com/ninjacato/tamago v0.0.0-20261208071855-5ef324dbdad6
 
 // The insomniacslk/dhcp library does not ship a GOOS=tamago build of its
 // `interfaces` subpackage. The vendored shim here provides a tamago build
@@ -20,6 +20,12 @@ replace github.com/insomniacslk/dhcp => ./vendor-dhcp
 // transaction-ID generation. Upstream has no tamago build; the vendored
 // copy adds one for the rand package.
 replace github.com/u-root/uio => ./vendor-uio
+
+// gVisor's TCP processor busy-waits on the endpoint lock and relies on the Go
+// scheduler preempting it. TamaGo has no preemption, so the loop can spin
+// forever ahead of the lock owner. The fork adds a yield on top of the pinned
+// commit (branch tamago-tcp-processor-yield).
+replace gvisor.dev/gvisor => github.com/ninjacato/gvisor v0.0.0-20261208062511-531d1aca3ea8
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.42.0

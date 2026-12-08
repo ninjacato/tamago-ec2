@@ -19,6 +19,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -145,9 +146,11 @@ func Run(start func()) {
 	dev.SetMTU(1500)
 	log.Printf("init done")
 
+	rxDepth, txDepth := ringDepths(dev)
+	log.Printf("ENA rings: rx=%d tx=%d", rxDepth, txDepth)
 	nic, err := ena.NewNIC(dev, ena.NICConfig{
-		RxDepth:   64,
-		TxDepth:   64,
+		RxDepth:   rxDepth,
+		TxDepth:   txDepth,
 		RxBufSize: 2048,
 	})
 	if err != nil {
@@ -163,7 +166,9 @@ func Run(start func()) {
 	dhcp.Logf = ena.RingLog.Logf
 	runDone := make(chan error, 1)
 	go func() {
-		runDone <- nic.Run()
+		err := nic.Run()
+		log.Printf("RESULT: ENA_RUN_EXIT build=%s err=%v", buildStamp, err)
+		runDone <- err
 	}()
 	log.Printf("NIC ready; running DHCP")
 
@@ -267,11 +272,41 @@ func Run(start func()) {
 	fatal("HTTP server stopped: %v", http.Serve(ln, mux))
 }
 
+// ringDepth matches the Linux ena driver's default ring size. A deep RX ring
+// absorbs bursts that arrive while the poll goroutine is descheduled or the
+// collector is running; a deep TX ring lets a whole TCP window be queued.
+const ringDepth = 1024
+
+// fallbackRingDepth is used when the device won't report its limits.
+const fallbackRingDepth = 64
+
+// ringDepths returns power-of-two RX and TX ring depths, at most ringDepth,
+// that fit the limits the device advertises.
+func ringDepths(dev *ena.Device) (rx, tx uint16) {
+	limits, err := dev.GetMaxQueuesExt()
+	if err != nil {
+		log.Printf("GET_FEATURE(MAX_QUEUES_EXT): %v; using %d-entry rings", err, fallbackRingDepth)
+		return fallbackRingDepth, fallbackRingDepth
+	}
+	fit := func(limits ...uint32) uint16 {
+		depth := uint32(ringDepth)
+		for _, limit := range limits {
+			for depth > limit && depth > 1 {
+				depth >>= 1
+			}
+		}
+		return uint16(depth)
+	}
+	return fit(limits.MaxRxSQDepth, limits.MaxRxCQDepth), fit(limits.MaxTxSQDepth, limits.MaxTxCQDepth)
+}
+
 func reserveDMA() {
 	// Allocate DMA memory above 4 GiB via UEFI.
 	// We try AllocateAddress at 0x1_0000_0000 (4 GiB); if that fails
 	// (address in use), fall back to the heap-based allocator.
-	const dmaBytes = 4 * 1024 * 1024
+	// Two rings of ringDepth 2 KiB packet buffers take 4 MiB; the rest
+	// covers the descriptor rings, admin queues and alignment.
+	const dmaBytes = 8 * 1024 * 1024
 	highDMA := uint64(0x1_00000000)
 	if err := x64.UEFI.Boot.AllocatePages(
 		uefi.AllocateAddress, uefi.EfiLoaderData,
@@ -361,7 +396,9 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vn
 		return nil, fmt.Errorf("EnableICMP: %w", err)
 	}
 
-	nic.SetRxHandler(func(frame []byte) {
+	// MakeWithData copies the payload and Push reserves stack-owned header space,
+	// so the NIC can reuse the DMA frame as soon as this callback returns.
+	nic.SetBorrowedRxHandler(func(frame []byte) {
 		if len(frame) < 14 {
 			return
 		}
@@ -379,28 +416,38 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease) (*vn
 }
 
 type enaTxNotifier struct {
-	link   *channel.Endpoint
-	nic    *ena.NIC
-	srcMAC net.HardwareAddr
+	link     *channel.Endpoint
+	nic      *ena.NIC
+	srcMAC   net.HardwareAddr
+	draining atomic.Bool
 }
 
+// WriteNotify runs in the sender's goroutine each time the stack queues a
+// packet. One caller at a time drains the queue into the TX ring and rings the
+// doorbell once for everything it moved; concurrent callers leave their packet
+// for that drainer rather than waiting on it.
 func (n *enaTxNotifier) WriteNotify() {
-	for {
-		pkt := n.link.Read()
-		if pkt == nil {
+	for n.draining.CompareAndSwap(false, true) {
+		queued := false
+		for pkt := n.link.Read(); pkt != nil; pkt = n.link.Read() {
+			var eth [header.EthernetMinimumSize]byte
+			copy(eth[:6], pkt.EgressRoute.RemoteLinkAddress)
+			copy(eth[6:12], n.srcMAC)
+			binary.BigEndian.PutUint16(eth[12:], uint16(pkt.NetworkProtocolNumber))
+			if n.nic.QueueTxParts(eth[:], pkt.AsSlices()) {
+				queued = true
+			}
+			pkt.DecRef()
+		}
+		if queued {
+			n.nic.FlushTx()
+		}
+		n.draining.Store(false)
+		// A packet queued after our last Read saw draining set and
+		// returned; pick it up now.
+		if n.link.NumQueued() == 0 {
 			return
 		}
-		var protoBytes [2]byte
-		binary.BigEndian.PutUint16(protoBytes[:], uint16(pkt.NetworkProtocolNumber))
-		frame := make([]byte, 0, 14+pkt.Size())
-		frame = append(frame, pkt.EgressRoute.RemoteLinkAddress...)
-		frame = append(frame, n.srcMAC...)
-		frame = append(frame, protoBytes[:]...)
-		for _, v := range pkt.AsSlices() {
-			frame = append(frame, v...)
-		}
-		pkt.DecRef()
-		n.nic.Tx(frame)
 	}
 }
 
