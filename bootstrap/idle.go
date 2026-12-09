@@ -30,8 +30,10 @@ const (
 	idleWakeVector = 0xf1
 
 	// A CPU keeps looking for work for idleSpinNS after it last ran
-	// something or was woken by another CPU, so under load the CPUs stay
-	// awake to share work.
+	// something, was woken by another CPU, or woke up to an ENA
+	// interrupt, so under load, and between the packets of an exchange,
+	// the CPUs stay awake. Waking a halted vCPU costs about 0.13 ms on
+	// c6a, far more than on c5n.
 	idleSpinNS = 200_000
 	// idleMaxHaltNS bounds one halt. A halted CPU still holds its P. It is
 	// woken for a stop-the-world request and for an ENA interrupt that the
@@ -116,14 +118,15 @@ var (
 // deliverIOWake hands a pending ENA interrupt to the receive loop. Any CPU
 // may deliver. Notifications coalesce, which is fine because the receive loop
 // drains both queues each time it wakes.
-func deliverIOWake() {
+func deliverIOWake() bool {
 	if atomic.LoadUint32(&ioPending) == 0 || atomic.SwapUint32(&ioPending, 0) == 0 {
-		return
+		return false
 	}
 	select {
 	case ioEvents <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 // wakeIdle is goos.WakeIdle: the runtime calls it when a CPU waiting in idle
@@ -334,7 +337,11 @@ func idle(pollUntil int64) {
 		sti()
 	}
 	woken := atomic.SwapUint32(&haltState[slot], cpuAwake) == cpuWoken
-	deliverIOWake()
+	if deliverIOWake() {
+		// The halt ended with work for the receive loop. More is
+		// likely to follow, so spin again before the next halt.
+		woken = true
+	}
 	c.lastCall = goos.Nanotime()
 	atomic.AddUint64(&idleNS, uint64(c.lastCall-now))
 	if c.bsp {
