@@ -24,8 +24,8 @@ github.com/ninjacato/go-boot v0.0.0-20261207134241-84585594d5fb h1:hTVG/FAXO10JJ
 github.com/ninjacato/go-boot v0.0.0-20261207134241-84585594d5fb/go.mod h1:Gy2x4ptbUyNqo3n5wFLp7z8kSdnCl6v5FayGHaBNd4g=
 github.com/ninjacato/gvisor v0.0.0-20261208225112-f6c7324bda50 h1:hkoohGhb/WfqjzWv6B0/hxdEC4L0NZV4+JM7B7KZDeQ=
 github.com/ninjacato/gvisor v0.0.0-20261208225112-f6c7324bda50/go.mod h1:QkHjoMIBaYtpVufgwv3keYAbln78mBoCuShZrPrer1Q=
-github.com/ninjacato/tamago v0.0.0-20261209073010-00485b59a882 h1:73m7/0EnmAY0Dtw6rK7yXvhPw//NZD7Fqac9vukGhrM=
-github.com/ninjacato/tamago v0.0.0-20261209073010-00485b59a882/go.mod h1:+p26O/6sbXO3PWWC22bFEuK4qDBmNzW4EgtXfE+kgyQ=
+github.com/ninjacato/tamago v0.0.0-20261209135057-8db020a41c6d h1:vVeGPGAErWxU7g0M12POBW2oJVnfbWbg9ZC8VZNMG3c=
+github.com/ninjacato/tamago v0.0.0-20261209135057-8db020a41c6d/go.mod h1:+p26O/6sbXO3PWWC22bFEuK4qDBmNzW4EgtXfE+kgyQ=
 github.com/pierrec/lz4/v4 v4.1.25 h1:kocOqRffaIbU5djlIBr7Wh+cx82C0vtFb0fOurZHqD0=
 github.com/pierrec/lz4/v4 v4.1.25/go.mod h1:EoQMVJgeeEOMsCqCzqFm2O0cJvljX2nGZjcRIPL34O4=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=

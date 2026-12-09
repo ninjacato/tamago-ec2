@@ -135,13 +135,19 @@ func Run(start func()) {
 		fatal("admin init: %v", err)
 	}
 
+	// The device answers according to how the driver describes itself,
+	// so the host attributes go first, as in Linux.
+	if err := dev.SetHostAttrConfig(); err != nil {
+		log.Printf("ENA host attributes not accepted: %v", err)
+	}
 	attr, err := dev.GetDeviceAttrs()
 	if err != nil {
 		fatal("GET_FEATURE(DEVICE_ATTRS): %v", err)
 	}
 	mac := net.HardwareAddr(attr.MAC[:])
 	log.Printf("mac=%v", mac)
-	dev.SetHostAttrConfig()
+	log.Printf("ENA device: impl=0x%x version=0x%x features=0x%x capabilities=0x%x",
+		attr.ImplID, attr.DeviceVersion, attr.SupportedFeatures, attr.Capabilities)
 	// Events from the device: link changes, keep-alives, warnings and
 	// errors. The receive loop reads them (ena.Device.PollEvents).
 	if sup, _, err := dev.GetAENQConfig(); err != nil {
@@ -151,7 +157,9 @@ func Run(start func()) {
 	}
 	// The lease decides the MTU later; until then, and for DHCP itself,
 	// the standard one applies.
-	dev.SetMTU(standardMTU)
+	if err := dev.SetMTU(standardMTU); err != nil {
+		log.Printf("SetMTU(%d): %v", standardMTU, err)
+	}
 	maxMTU := standardMTU
 	if n, err := strconv.Atoi(mtuLimit); err != nil || n < standardMTU {
 		fatal("invalid mtuLimit %q", mtuLimit)
