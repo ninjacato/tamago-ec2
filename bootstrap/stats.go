@@ -5,6 +5,7 @@ package bootstrap
 import (
 	"runtime"
 	"sync/atomic"
+	"time"
 
 	"runtime/goos"
 
@@ -18,8 +19,9 @@ var (
 )
 
 // NetworkCounters returns cumulative counters for the ENA interface: the
-// driver's own packet, wakeup and register-write counts, CPU idle time, the device's
-// traffic and drop counts, and the EC2 allowance counters (packets EC2
+// driver's own packet, wakeup and register-write counts, CPU idle time, the
+// device's events (keep-alives, link state, errors), the device's traffic
+// and drop counts, and the EC2 allowance counters (packets EC2
 // queued or dropped because the instance exceeded a limit of its type).
 // Subtract two snapshots to measure an interval.
 //
@@ -52,6 +54,23 @@ func NetworkCounters() map[string]uint64 {
 		"idle_ns":   atomic.LoadUint64(&idleNS),
 		"uptime_ns": uint64(goos.Nanotime()),
 		"cpus":      uint64(runtime.GOMAXPROCS(0)),
+	}
+	// What the device has reported through its event queue. The device
+	// sends a keep-alive every second; keep_alive_age_ms far above 1000
+	// means the device or the driver's polling of it has stopped.
+	e := dev.Events()
+	m["keep_alives"] = e.KeepAlives
+	m["link_changes"] = e.LinkChanges
+	m["device_errors"] = e.FatalErrors + e.ResetRequests
+	m["device_warnings"] = e.Warnings
+	if e.LinkKnown {
+		m["link_up"] = 0
+		if e.LinkUp {
+			m["link_up"] = 1
+		}
+	}
+	if !e.LastKeepAlive.IsZero() {
+		m["keep_alive_age_ms"] = uint64(max(time.Since(e.LastKeepAlive), 0) / time.Millisecond)
 	}
 	if s, err := dev.GetBasicStats(); err == nil {
 		m["dev_rx_packets"] = s.RxPackets

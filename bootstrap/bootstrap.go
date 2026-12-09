@@ -142,8 +142,12 @@ func Run(start func()) {
 	mac := net.HardwareAddr(attr.MAC[:])
 	log.Printf("mac=%v", mac)
 	dev.SetHostAttrConfig()
-	if sup, _, err := dev.GetAENQConfig(); err == nil {
-		dev.SetAENQConfig(ena.AENQGroupsDefault & sup)
+	// Events from the device: link changes, keep-alives, warnings and
+	// errors. The receive loop reads them (ena.Device.PollEvents).
+	if sup, _, err := dev.GetAENQConfig(); err != nil {
+		log.Printf("ENA events not available: %v", err)
+	} else if err := dev.SetAENQConfig(ena.AENQGroupsDefault & sup); err != nil {
+		log.Printf("ENA events not enabled: %v", err)
 	}
 	// The lease decides the MTU later; until then, and for DHCP itself,
 	// the standard one applies.
