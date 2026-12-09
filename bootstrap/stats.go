@@ -57,12 +57,17 @@ func NetworkCounters() map[string]uint64 {
 	}
 	// What the device has reported through its event queue. The device
 	// sends a keep-alive every second; keep_alive_age_ms far above 1000
-	// means the device or the driver's polling of it has stopped.
+	// means the device or the driver's polling of it has stopped, and
+	// after six seconds the driver resets the device.
 	e := dev.Events()
 	m["keep_alives"] = e.KeepAlives
 	m["link_changes"] = e.LinkChanges
 	m["device_errors"] = e.FatalErrors + e.ResetRequests
 	m["device_warnings"] = e.Warnings
+	// Times the driver reset the device to recover it, and attempts
+	// that failed.
+	m["device_resets"] = e.Resets
+	m["device_reset_failures"] = e.ResetFailures
 	if e.LinkKnown {
 		m["link_up"] = 0
 		if e.LinkUp {

@@ -188,6 +188,12 @@ func Run(start func()) {
 	go func() {
 		err := nic.Run()
 		log.Printf("RESULT: ENA_RUN_EXIT build=%s err=%v", buildStamp, err)
+		if err != nil && netNIC.Load() != nil {
+			// The driver resets a failed device on its own and
+			// only returns an error when that did not help. The
+			// network is gone for good; start over.
+			Reboot("network device failed: " + err.Error())
+		}
 		runDone <- err
 	}()
 	log.Printf("NIC ready; running DHCP")
