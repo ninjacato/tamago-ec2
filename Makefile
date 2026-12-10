@@ -10,7 +10,13 @@
 #                  family with UEFI + ENA).
 #   NAME           Tag + AMI base name (default: tamago-ec2).
 #   IMG_SIZE_MB    Raw disk-image size in MiB (default: 64).
-#   TAMAGO         Path to the tamago Go toolchain `go` binary.
+#   TAMAGO         Path to the tamago Go toolchain `go` binary. It must be
+#                  built from the fork below; `make toolchain` does that.
+#   TAMAGO_GO_DIR  Where `make toolchain` puts the toolchain.
+#   TAMAGO_GO_REPO, TAMAGO_GO_REF
+#                  Toolchain source. The upstream tamago-go 1.26.2 runtime
+#                  can crash at the end of a garbage collection; this
+#                  branch carries the fix.
 #   OBJCOPY        GNU objcopy (used to convert the Go ELF to PE32+).
 
 REGION        ?= us-west-2
@@ -19,7 +25,10 @@ SUBNET_ID     ?=
 SECURITY_GROUP_ID ?=
 NAME          ?= tamago-ec2
 IMG_SIZE_MB   ?= 64
-TAMAGO        ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/tamago-go/tamago-go1.26.2/bin/go
+TAMAGO_GO_REPO ?= https://github.com/ninjacato/tamago-go
+TAMAGO_GO_REF  ?= tamago-ec2
+TAMAGO_GO_DIR  ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/tamago-go/tamago-go-ec2
+TAMAGO        ?= $(TAMAGO_GO_DIR)/bin/go
 OBJCOPY       ?= $(shell command -v objcopy 2>/dev/null || command -v gobjcopy 2>/dev/null)
 
 MODE ?= http
@@ -58,7 +67,7 @@ SNAPSHOT_ID_FILE := $(STATE_DIR)/.snapshot-id$(SUFFIX)
 AMI_ID_FILE      := $(STATE_DIR)/.ami-id$(SUFFIX)
 INSTANCE_ID_FILE := $(STATE_DIR)/.instance-id$(SUFFIX)
 
-.PHONY: all efi img snapshot ami boot tail terminate deregister clean help
+.PHONY: all toolchain efi img snapshot ami boot tail terminate deregister clean help
 
 ifeq ($(MODE),serial)
 all:
@@ -69,6 +78,7 @@ endif
 
 help:
 	@echo "Targets (build pipeline runs in order):"
+	@echo "  toolchain   fetch and build the Go toolchain into $(TAMAGO_GO_DIR)"
 	@echo "  efi         build $(EFI_BIN) PE32+ EFI app"
 	@echo "  img         build $(IMG) raw GPT disk image"
 	@echo "  snapshot    upload disk blocks directly to an EBS snapshot"
@@ -81,12 +91,27 @@ help:
 	@echo ""
 	@echo "Vars:  REGION=$(REGION)  INSTANCE_TYPE=$(INSTANCE_TYPE)"
 
+# -- toolchain --------------------------------------------------------
+
+# Building the toolchain needs a Go 1.24.6 or later compiler on PATH (or
+# GOROOT_BOOTSTRAP) and takes a few minutes.
+toolchain:
+	@if [ -d "$(TAMAGO_GO_DIR)/.git" ]; then \
+	    git -C "$(TAMAGO_GO_DIR)" fetch --depth 1 origin "$(TAMAGO_GO_REF)" && \
+	    git -C "$(TAMAGO_GO_DIR)" checkout -q --detach FETCH_HEAD; \
+	else \
+	    mkdir -p "$(dir $(TAMAGO_GO_DIR))" && \
+	    git clone --depth 1 --branch "$(TAMAGO_GO_REF)" "$(TAMAGO_GO_REPO)" "$(TAMAGO_GO_DIR)"; \
+	fi
+	cd "$(TAMAGO_GO_DIR)/src" && ./make.bash
+	@sh scripts/check-toolchain.sh "$(TAMAGO_GO_DIR)/bin/go"
+
 # -- build ------------------------------------------------------------
 
 efi: $(EFI_BIN)
 
-$(ELF_BIN): smp/*.go smp/*.s internal/ssmenv/*.go certs/*.go certs/amazon-root-ca-1.pem *.go bootstrap/*.go bootstrap/*.s dhcp/*.go Makefile go.mod go.sum
-	@if [ ! -x "$(TAMAGO)" ]; then echo "error: TAMAGO=$(TAMAGO) not executable"; exit 1; fi
+$(ELF_BIN): smp/*.go smp/*.s internal/ssmenv/*.go certs/*.go certs/amazon-root-ca-1.pem *.go bootstrap/*.go bootstrap/*.s dhcp/*.go scripts/check-toolchain.sh Makefile go.mod go.sum
+	@sh scripts/check-toolchain.sh "$(TAMAGO)"
 	$(GOENV) $(TAMAGO) build -tags $(UEFI_TAGS) -trimpath \
 	    -ldflags "$(UEFI_LDFLAGS) -X $(BOOT_PKG).buildStamp=$(BUILD_STAMP)" \
 	    -o $(ELF_BIN) .

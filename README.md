@@ -11,9 +11,19 @@ HTTP listener reports readiness.
 
 ## Prerequisites
 
-- The [TamaGo Go 1.26.2 toolchain](https://github.com/usbarmory/tamago-go).
-  The Makefile looks in the Linux user cache by default. Set `TAMAGO` to the
-  absolute path of the compiler if installed elsewhere.
+- The TamaGo Go 1.26.2 toolchain built from branch `tamago-ec2` of
+  [ninjacato/tamago-go](https://github.com/ninjacato/tamago-go). Run
+  `make toolchain` to fetch and build it into the user cache, where the
+  Makefile looks by default. It needs a Go 1.24.6 or later compiler on
+  `PATH` and takes a few minutes. Set `TAMAGO` to the absolute path of
+  the compiler if it is built elsewhere.
+
+  Do not use the upstream `tamago-go1.26.2` toolchain. Its runtime can
+  crash at the end of a garbage collection with `TamaGo requested more
+  threads than online CPUs`, and it never calls the hook that wakes a
+  halted CPU. It compiles this project without a warning, so the build
+  checks the toolchain's runtime source and stops if the changes are
+  missing (`scripts/check-toolchain.sh`).
 - GNU binutils (`objcopy`), `mtools`, and `gdisk` (for `sgdisk`).
   - Debian/Ubuntu: `sudo apt install binutils mtools gdisk`
   - Fedora: `sudo dnf install binutils mtools gdisk`
@@ -77,7 +87,7 @@ supply enabled CPU IDs through EFI MP Services or the ACPI MADT.
 
 ## Serial boot demo
 
-Set `TAMAGO` to the absolute path of your TamaGo compiler. On Ubuntu install
+Build the toolchain first (`make toolchain`, see Prerequisites). On Ubuntu install
 `qemu-system-x86` and `ovmf` alongside the image prerequisites. Run:
 
 ```sh
@@ -121,7 +131,10 @@ same VPC in the AMI region. The serial demo needs no inbound rule.
 | `INSTANCE_TYPE` | `t3.micro`                                                 | Smallest Nitro family with UEFI + ENA + 1 GiB RAM.   |
 | `NAME`          | `tamago-ec2`                                     | Used for AMI name and instance Name tag.             |
 | `IMG_SIZE_MB`   | `64`                                                       | Raw image is sparse; AWS expands to ≥ 1 GiB on boot. |
-| `TAMAGO`        | `${XDG_CACHE_HOME:-$HOME/.cache}/tamago-go/tamago-go1.26.2/bin/go` | Path to the TamaGo `go` binary.                      |
+| `TAMAGO`        | `$(TAMAGO_GO_DIR)/bin/go`                                  | Path to the TamaGo `go` binary.                      |
+| `TAMAGO_GO_DIR` | `${XDG_CACHE_HOME:-$HOME/.cache}/tamago-go/tamago-go-ec2`  | Where `make toolchain` builds the toolchain.         |
+| `TAMAGO_GO_REPO`| `https://github.com/ninjacato/tamago-go`                   | Toolchain source.                                    |
+| `TAMAGO_GO_REF` | `tamago-ec2`                                               | Branch or tag of the toolchain source.               |
 | `OBJCOPY`       | auto                                                       | GNU objcopy; on macOS use `brew --prefix binutils`.  |
 
 ## Cleanup
