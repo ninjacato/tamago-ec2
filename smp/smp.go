@@ -52,6 +52,12 @@ type mailbox struct {
 // allocate, block or print. It may enable interrupts.
 var APSetup func()
 
+// BootPage returns the address of the page the secondary CPUs start on,
+// once StartWithBSPSetup has allocated it, or zero if there are none. The
+// page tables the CPUs start with must map it for reading, writing and
+// execution at that address until StartWithBSPSetup returns.
+func BootPage() uint64 { return sipiPage }
+
 var (
 	workers    []mailbox
 	bootSlot   *mailbox // only republished after the previous AP acknowledges entry
@@ -98,6 +104,7 @@ func discover() ([]uint32, error) {
 }
 
 func preparePage(page uintptr) bool
+func refreshPage(page uintptr) bool
 func apicBase() uintptr
 func loadMMIO(addr uintptr) uint32
 func storeMMIO(addr uintptr, value uint32)
@@ -150,6 +157,10 @@ func StartWithBSPSetup(setup func(*uefi.MemoryMap) error) (int, error) {
 	if setup != nil {
 		if err := setup(memoryMap); err != nil {
 			return 0, err
+		}
+		// setup may have changed what every CPU must agree on.
+		if len(ids) > 0 && !refreshPage(uintptr(sipiPage)) {
+			return 0, fmt.Errorf("SIPI requires page tables below 4 GiB")
 		}
 	}
 	if len(ids) > 0 {

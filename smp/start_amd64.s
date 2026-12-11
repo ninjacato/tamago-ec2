@@ -87,6 +87,26 @@ gate:
 unsupported:
 	RET
 
+// func refreshPage(page uintptr) bool
+//
+// Stores the page tables and the EFER value of the calling CPU in the
+// prepared page again, for a caller that changed them after preparePage.
+TEXT ·refreshPage(SB),NOSPLIT|NOFRAME,$0-9
+	MOVQ page+0(FP), DI
+	MOVB $0, ret+8(FP)
+	MOVQ CR3, AX
+	MOVQ AX, DX
+	SHRQ $32, DX
+	JNZ refused
+	MOVL AX, CR3OFF(DI)
+	MOVL $0xc0000080,CX
+	RDMSR
+	ANDL $~(1<<10),AX // LMA is read-only
+	MOVL AX,EFEROFF(DI)
+	MOVB $1, ret+8(FP)
+refused:
+	RET
+
 // SIPI enters with CS.base = vector << 12, IP = 0, no usable stack.
 // 0x66 A1 iw is MOV EAX, moffs16 in 16-bit mode.
 #define LOAD_EAX(off) BYTE $0x66; BYTE $0xa1; WORD $off

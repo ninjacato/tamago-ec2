@@ -6,10 +6,12 @@
 package bootstrap
 
 import (
-	"encoding/binary"
 	"log"
 	"sync/atomic"
-	"unsafe"
+
+	"github.com/usbarmory/tamago/soc/amazon/ena"
+
+	"github.com/ninjacato/tamago-ec2/ring3"
 )
 
 // isrTrampoline is the native ISR implementation (asm).
@@ -19,66 +21,24 @@ import (
 // the poll loop; the ISR's only job is "tell the APIC we got it."
 func isrTrampoline()
 
-var (
-	idtBaseAddr uint64
-	idtLimit    uint16
-	idtLoaded   bool
-)
-
-// idtPointer is what we pass to LIDT: a 10-byte struct of
-// { u16 limit, u64 base }. We pack it manually.
-var idtPointer [10]byte
-var idtStorage [4096 + 15]byte
-
-// idt_lidt is defined in isr_amd64.s and loads IDT from idtPointer.
-func idt_lidt(ptr uintptr)
-
-// installMSIXIDT builds an IDT, LIDTs it, masks the legacy 8259 PIC,
-// and leaves interrupts disabled until all interrupt sources are configured.
-func installMSIXIDT() {
-	if idtLoaded {
-		return
+// registerInterruptHandlers names the handler for every device interrupt
+// vector. The ring3 package owns the interrupt table; its stubs continue in
+// these handlers. Vector 255 is the LAPIC spurious vector, which must not be
+// acknowledged; idleTimerVector and idleWakeVector only end a halt or a stay
+// at ring 3.
+func registerInterruptHandlers() {
+	for v := 32; v < 256; v++ {
+		addr := isrTrampolineAddr()
+		switch v {
+		case 255:
+			addr = spuriousAddr()
+		case idleTimerVector, idleWakeVector:
+			addr = idleTimerTrampolineAddr()
+		case int(ena.MSIXVectorBase) + 1, int(ena.MSIXVectorBase) + 2: // ENA TX and RX
+			addr = ioTrampolineAddr()
+		}
+		ring3.SetHandler(v, addr)
 	}
-	cli()
-	maskPIC()
-
-	const entries = 256
-	const entrySize = 16
-	const totalBytes = entries * entrySize
-
-	// IDTR is CPU-local. The table is static, aligned, and does not use ENA DMA.
-	addr := (uintptr(unsafe.Pointer(&idtStorage[0])) + 15) &^ uintptr(15)
-	offset := addr - uintptr(unsafe.Pointer(&idtStorage[0]))
-	buf := idtStorage[offset : offset+totalBytes]
-
-	// Populate vectors 32..254 with a gate pointing at isrTrampoline.
-	// Gate descriptor layout (Intel SDM Vol 3A §6.14.1):
-	//   0-1 : offset[15:0]
-	//   2-3 : segment selector
-	//   4   : IST (0 = use RSP)
-	//   5   : type+attr (0x8E = present, ring 0, interrupt gate)
-	//   6-7 : offset[31:16]
-	//   8-11: offset[63:32]
-	//   12-15: reserved/zero
-	isrAddrVal := uint64(isrTrampolineAddr())
-
-	// The code segment is the one of the descriptor table that
-	// ring3.InstallCPU loaded. If that did not happen it is the
-	// firmware's, which is a flat 64-bit ring 0 segment as well.
-	cs := readCS()
-	fillIDT(buf, cs, 32, isrAddrVal)
-	setExceptionGates(buf, cs)
-
-	idtBaseAddr = uint64(addr)
-	idtLimit = uint16(totalBytes - 1)
-
-	binary.LittleEndian.PutUint16(idtPointer[0:], idtLimit)
-	binary.LittleEndian.PutUint64(idtPointer[2:], idtBaseAddr)
-
-	log.Printf("isr: IDT @0x%x, ISR @0x%x, CS=0x%x", idtBaseAddr, isrAddrVal, cs)
-
-	idt_lidt(uintptr(unsafe.Pointer(&idtPointer[0])))
-	idtLoaded = true
 }
 
 // setLAPICSpuriousVector sets the LAPIC SVR spurious-interrupt vector
@@ -93,9 +53,6 @@ func setLAPICSpuriousVector() {
 	svr = (svr &^ 0xff) | 0xff
 	write32(lapicSVR, svr)
 }
-
-// readCS reads the CS selector. Implemented in isr_amd64.s.
-func readCS() uint16
 
 // isrTrampolineAddr returns the raw address of the asm isrTrampoline
 // entry point (for IDT gate installation).

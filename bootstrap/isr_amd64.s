@@ -33,20 +33,6 @@ TEXT ·isrTrampoline(SB),NOSPLIT|NOFRAME,$0
 	POPQ	AX
 	IRETQ
 
-// func idt_lidt(ptr uintptr)
-// Loads IDT from 10-byte pointer at DI.
-TEXT ·idt_lidt(SB),NOSPLIT|NOFRAME,$0-8
-	MOVQ	ptr+0(FP), AX
-	LIDT	(AX)
-	RET
-
-// func readCS() uint16
-TEXT ·readCS(SB),NOSPLIT|NOFRAME,$0-2
-	XORQ	AX, AX
-	MOVW	CS, AX
-	MOVW	AX, ret+0(FP)
-	RET
-
 // func isrTrampolineAddr() uintptr
 // Returns the raw abi0 address of isrTrampoline for installation in
 // the IDT. Using *(*uintptr)(&f) on a Go function value goes through

@@ -86,6 +86,7 @@ func Run(start func()) {
 	if dev != nil {
 		reserveDMA()
 	}
+	reserveService()
 	runtimeWrite = writeCOM1
 	var memoryMap *uefi.MemoryMap
 	var pciRows string
@@ -359,10 +360,12 @@ func reserveDMA() {
 	// descriptor rings, admin queues and alignment.
 	const dmaBytes = 24 * 1024 * 1024
 	highDMA := uint64(0x1_00000000)
+	dmaRegion = ring3.Region{Addr: highDMA, Size: dmaBytes}
 	if err := x64.UEFI.Boot.AllocatePages(
 		uefi.AllocateAddress, uefi.EfiLoaderData,
 		dmaBytes, highDMA,
 	); err != nil {
+		dmaRegion = ring3.Region{}
 		log.Printf("high DMA alloc at 0x%x failed (%v); falling back to heap DMA", highDMA, err)
 		if err2 := x64.AllocateDMA(dmaBytes); err2 != nil {
 			fatal("AllocateDMA: %v", err2)
@@ -392,6 +395,13 @@ func setupENABars(dev *ena.Device) error {
 		log.Printf("no MSI-X capability found")
 	}
 
+	// The registers the driver uses: the device's first memory range and
+	// the one that holds the interrupt table.
+	deviceRegions = append(deviceRegions, barRegion(dev.PCI, 0))
+	if bir, _, tableAddr := dev.MSIXTableBase(); tableAddr != 0 && bir != 0 {
+		deviceRegions = append(deviceRegions, barRegion(dev.PCI, bir))
+	}
+
 	// MTRR already covers BAR0 as UC on c5n; PTE fix is belt-and-suspenders.
 	setPTEUncached(dev.BaseAddr())
 	if _, _, tableAddr := dev.MSIXTableBase(); tableAddr != 0 {
@@ -402,15 +412,17 @@ func setupENABars(dev *ena.Device) error {
 }
 
 func setupBSPInterrupts() {
+	// Legacy interrupt sources from the firmware's time (timer, keyboard,
+	// clock) must not reach the new interrupt table.
+	cli()
+	maskPIC()
+	registerInterruptHandlers()
 	if !ring3.InstallCPU() {
 		log.Printf("ring3: no descriptor table for the boot CPU")
 	}
-	installMSIXIDT()
 	// From here on a nil pointer dereference is a page fault, which the
 	// handlers just installed report before they reset the machine.
-	if err := ring3.UnmapZeroPage(); err != nil {
-		log.Printf("ring3: the zero page stays mapped: %v", err)
-	}
+	protectMemory()
 	maskAllIOAPIC()
 	x64.AMD64.LAPIC.Enable()
 	maskAllLAPICLVT()

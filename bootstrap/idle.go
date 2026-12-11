@@ -3,13 +3,10 @@
 package bootstrap
 
 import (
-	"encoding/binary"
 	"log"
+	"runtime"
 	"runtime/goos"
 	"sync/atomic"
-	"unsafe"
-
-	"github.com/usbarmory/tamago/soc/amazon/ena"
 
 	"github.com/ninjacato/tamago-ec2/ring3"
 )
@@ -44,6 +41,9 @@ const (
 	// Waking it for those was measured and cost more than it gained: the
 	// CPU that made the goroutine runnable usually runs it sooner itself.
 	idleMaxHaltNS = 1_000_000
+	// userSliceNS is the longest a thread stays at ring 3 while kernel
+	// goroutines may be waiting for its CPU.
+	userSliceNS = 1_000_000
 	// Deadlines closer than idleMinHaltNS are not worth a halt.
 	idleMinHaltNS = 20_000
 	// Two idle calls further apart than idleGapNS mean the CPU ran
@@ -104,11 +104,6 @@ var (
 	// lapicTicksPerMS is the LAPIC timer rate at divide-by-16.
 	lapicTicksPerMS uint64
 
-	// The APs run on the GDT from the SMP startup page, so they need IDT
-	// gates with that code selector.
-	apIDTStorage [4096 + 15]byte
-	apIDTPointer [10]byte
-
 	// ioPending is set by the interrupt handler of the ENA TX and RX
 	// vectors, which all target the BSP. The handler may interrupt code
 	// that holds scheduler locks, so it only stores this flag; the idle
@@ -139,14 +134,11 @@ func wakeIdle(urgent bool) {
 	atomic.AddUint32(&wakeSeq, 1)
 	if urgent {
 		wakeHaltedCPUs()
+		ring3.KickUserCPUs()
 	}
 }
 
 const bspHalted = 1 << 62
-
-// apCodeSelector is the flat 64-bit code segment in the GDT that the smp
-// package gives every AP, and in the one ring3.InstallCPU replaces it with.
-const apCodeSelector = ring3.KernelCode
 
 func currentG() uintptr
 func haltUntilInterrupt()
@@ -155,52 +147,8 @@ func rdtsc() uint64
 func idleTimerTrampolineAddr() uintptr
 func ioTrampolineAddr() uintptr
 
-// fillIDT writes interrupt gates for vectors first..255 into a 256-entry
-// table. Vector 255 is the LAPIC spurious vector, which must not be
-// acknowledged; idleTimerVector and idleWakeVector only end a halt.
-func fillIDT(buf []byte, cs uint16, first int, handler uint64) {
-	for v := first; v < 256; v++ {
-		addr := handler
-		switch v {
-		case 255:
-			addr = uint64(spuriousAddr())
-		case idleTimerVector, idleWakeVector:
-			addr = uint64(idleTimerTrampolineAddr())
-		case int(ena.MSIXVectorBase) + 1, int(ena.MSIXVectorBase) + 2: // ENA TX and RX
-			addr = uint64(ioTrampolineAddr())
-		}
-		setIDTGate(buf, v, cs, addr)
-	}
-}
-
-// Gate descriptor layout (Intel SDM Vol 3A §6.14.1): offset[15:0], segment
-// selector, IST (0 = stay on the current stack), type and attributes (0x8e =
-// present, ring 0, interrupt gate), offset[31:16], offset[63:32], reserved.
-func setIDTGate(buf []byte, v int, cs uint16, addr uint64) {
-	entry := buf[v*16 : (v+1)*16]
-	binary.LittleEndian.PutUint16(entry[0:], uint16(addr))
-	binary.LittleEndian.PutUint16(entry[2:], cs)
-	entry[4] = 0
-	entry[5] = 0x8e
-	binary.LittleEndian.PutUint16(entry[6:], uint16(addr>>16))
-	binary.LittleEndian.PutUint32(entry[8:], uint32(addr>>32))
-}
-
-// setExceptionGates points vectors 0 to 31 at the exception handlers of the
-// ring3 package. A CPU exception at ring 0 is logged to the serial port and
-// restarts the machine. Three vectors run on stacks of their own, which the
-// task state segment that ring3.InstallCPU loads provides.
-func setExceptionGates(buf []byte, cs uint16) {
-	for v := 0; v < 32; v++ {
-		handler, ist := ring3.ExceptionGate(v)
-		setIDTGate(buf, v, cs, uint64(handler))
-		buf[v*16+4] = ist
-	}
-}
-
 // setupIdleTimer measures the LAPIC timer rate and arms the BSP's timer LVT.
-// It also builds the IDT the APs load when they start. Call on
-// the BSP after the LAPIC is enabled and before interrupts are.
+// Call on the BSP after the LAPIC is enabled and before interrupts are.
 func setupIdleTimer() {
 	bspAPICID = read32(lapicIDReg) >> 24
 	write32(lapicTimerDivReg, lapicDivide16)
@@ -216,14 +164,6 @@ func setupIdleTimer() {
 	write32(lapicTimerInitReg, 0)
 	lapicTicksPerMS = elapsed * 1_000_000 / window
 	write32(lapicLVTTimerReg, idleTimerVector) // one-shot, unmasked
-
-	addr := (uintptr(unsafe.Pointer(&apIDTStorage[0])) + 15) &^ uintptr(15)
-	offset := addr - uintptr(unsafe.Pointer(&apIDTStorage[0]))
-	buf := apIDTStorage[offset : offset+4096]
-	setExceptionGates(buf, apCodeSelector)
-	fillIDT(buf, apCodeSelector, 32, uint64(isrTrampolineAddr()))
-	binary.LittleEndian.PutUint16(apIDTPointer[0:], 4095)
-	binary.LittleEndian.PutUint64(apIDTPointer[2:], uint64(addr))
 	log.Printf("idle: LAPIC timer %d ticks/ms", lapicTicksPerMS)
 }
 
@@ -231,7 +171,19 @@ func setupIdleTimer() {
 // wakeups and halts idle CPUs. Without a calibrated LAPIC timer the CPUs keep
 // spinning, as in the stock UEFI port. Call once every CPU is running.
 func installIdle() {
+	// Every CPU has started: nothing executes the page they started on
+	// any more.
+	ring3.SealBoot()
 	haltWhenIdle = lapicTicksPerMS != 0
+	// Threads at ring 3 run on every CPU. A stay there ends after
+	// userSliceNS at the latest, through the same one-shot timer that
+	// ends a halt, and at once when the runtime wants all goroutines
+	// stopped.
+	ring3.SetCPUs(runtime.GOMAXPROCS(0))
+	if lapicTicksPerMS != 0 {
+		ring3.SetTick(uint32(lapicTicksPerMS*userSliceNS/1_000_000), idleGapTSC*userSliceNS/idleGapNS)
+		ring3.SetKick(idleWakeVector)
+	}
 	goos.WakeIdle = wakeIdle
 	goos.Idle = idle
 }
@@ -240,13 +192,13 @@ var haltWhenIdle bool
 
 // setupAPInterrupts runs on an AP when the runtime gives it its thread,
 // before any other Go code runs there (smp.APSetup). The AP has interrupts
-// disabled and its startup IDT, which only covers exceptions. It must not
-// allocate, block or print.
+// disabled and its startup IDT, which only covers exceptions;
+// ring3.InstallCPU loads the descriptor and interrupt tables all CPUs use.
+// It must not allocate, block or print.
 //
 //go:nosplit
 func setupAPInterrupts() {
 	ring3.InstallCPU()
-	idt_lidt(uintptr(unsafe.Pointer(&apIDTPointer[0])))
 	write32(lapicSVRReg, 0x1ff) // software-enable, spurious vector 255
 	write32(lapicTimerDivReg, lapicDivide16)
 	write32(lapicLVTTimerReg, idleTimerVector)
@@ -344,6 +296,7 @@ func idle(pollUntil int64) {
 		write32(lapicTimerInitReg, uint32(ticks))
 		haltUntilInterrupt()
 		write32(lapicTimerInitReg, 0)
+		ring3.TimerChanged()
 	} else {
 		sti()
 	}

@@ -82,44 +82,77 @@ const (
 // to an ordinary function. They are nosplit and call only nosplit code, which
 // leaves the scheduler no point to step in.
 
+// ready returns the calling CPU's area if a stay can be made there.
+//
+//go:nosplit
+func ready() *cpuArea {
+	c := currentCPU()
+	if c == nil || !interruptsOn() {
+		return nil
+	}
+	return c
+}
+
+// stay runs the stub until it makes a system call or raises an exception.
+// A device interrupt ends a stay; the stub is then entered again where it
+// was, which needs the return instruction that restores every register.
+//
+//go:nosplit
+func stay(c *cpuArea, r *Regs) {
+	usePCID(c, r.CR3)
+	sysret := r.Sysret
+	for {
+		enterUser(r)
+		if r.Vector < 32 || r.Vector == VectorSyscall {
+			break
+		}
+		r.Sysret = 0
+	}
+	r.Sysret = sysret
+}
+
 // enter runs one stay at ring 3 and returns the CPU it ran on, or -1 if the
-// CPU is not set up for it yet. A secondary CPU loads its interrupt table
-// the first time it goes idle; until then an interrupt at ring 3 would have
-// no handler.
+// CPU is not set up for it.
 //
 //go:nosplit
 func enter(r *Regs) int {
-	c := currentCPU()
-	if c == nil || !interruptsOn() {
+	c := ready()
+	if c == nil {
 		return -1
 	}
-	usePCID(r.CR3)
-	enterUser(r)
+	c.fastCount = 0
+	stay(c, r)
 	return int(c.index)
 }
 
 // usePCID enables process-context identifiers on the calling CPU if cr3
-// asks to keep the translation cache. The kernel's own page tables stay on
-// identifier 0.
+// asks to keep the translation cache, and makes the return to the kernel's
+// page tables keep it or empty it likewise. The kernel's own page tables
+// stay on identifier 0.
 //
 //go:nosplit
-func usePCID(cr3 uint64) {
-	if cr3>>63 != 0 && readCR4()&(1<<17) == 0 {
-		writeCR4(readCR4() | 1<<17)
+func usePCID(c *cpuArea, cr3 uint64) {
+	if cr3>>63 == 0 {
+		c.noFlush = 0
+		return
 	}
+	if readCR4()&cr4PCIDE == 0 {
+		writeCR4(readCR4() | cr4PCIDE)
+	}
+	c.noFlush = 1 << 63
 }
 
 // tripLoop enters ring 3 n times and comes back to Go each time.
 //
 //go:nosplit
 func tripLoop(r *Regs, n int) int {
-	c := currentCPU()
-	if c == nil || !interruptsOn() {
+	c := ready()
+	if c == nil {
 		return -1
 	}
-	usePCID(r.CR3)
+	c.fastCount = 0
 	for i := 0; i < n; i++ {
-		enterUser(r)
+		stay(c, r)
 	}
 	return int(c.index)
 }
@@ -129,14 +162,14 @@ func tripLoop(r *Regs, n int) int {
 //
 //go:nosplit
 func fastStay(r *Regs, n, flags uint64) int {
-	c := currentCPU()
-	if c == nil || !interruptsOn() {
+	c := ready()
+	if c == nil {
 		return -1
 	}
-	usePCID(r.CR3)
 	c.fastFlags = flags
 	c.fastCount = n + 1
-	enterUser(r)
+	stay(c, r)
+	c.fastCount = 0
 	return int(c.index)
 }
 
@@ -144,16 +177,19 @@ func fastStay(r *Regs, n, flags uint64) int {
 type timerState struct {
 	lvt       uint32
 	left      uint32
+	vector    uint64 // what ended the stay
+	others    int    // stays that other devices' interrupts ended before
 	pending   bool
 	inService bool
 }
 
-// timerStay arms the CPU's one-shot timer and makes one stay.
+// timerStay arms the CPU's one-shot timer and makes one stay, which the
+// timer's interrupt should end; a second stay lets the stub finish.
 //
 //go:nosplit
 func timerStay(r *Regs, ticks uint32, st *timerState) int {
-	c := currentCPU()
-	if c == nil || !interruptsOn() {
+	c := ready()
+	if c == nil {
 		return -1
 	}
 	st.lvt = read32(lapicLVTTimer)
@@ -161,8 +197,21 @@ func timerStay(r *Regs, ticks uint32, st *timerState) int {
 	if vector < 32 || st.lvt&(1<<16) != 0 || st.lvt&(3<<17) != 0 {
 		return int(c.index)
 	}
+	c.fastCount = 0
+	c.noFlush = 0
+	c.tickUntil = 0
 	write32(lapicTimerIni, ticks)
-	enterUser(r)
+	// Another device's interrupt can end the stay first. Go on until
+	// the timer's does, or the stub finishes.
+	for {
+		enterUser(r)
+		st.vector = r.Vector
+		if st.vector < 32 || st.vector == VectorSyscall || st.vector == uint64(vector) {
+			break
+		}
+		st.others++
+		r.Sysret = 0
+	}
 	st.left = read32(lapicTimerCur)
 	if st.left != 0 {
 		write32(lapicTimerIni, 0) // stop it
@@ -170,6 +219,9 @@ func timerStay(r *Regs, ticks uint32, st *timerState) int {
 	word, mask := uintptr(vector/32)*0x10, uint32(1)<<(vector%32)
 	st.pending = read32(lapicIRR+word)&mask != 0
 	st.inService = read32(lapicISR+word)&mask != 0
+	if st.vector >= 32 && st.vector != VectorSyscall {
+		stay(c, r)
+	}
 	return int(c.index)
 }
 
@@ -284,11 +336,12 @@ func (p *prober) checks() {
 }
 
 // interrupt arms this CPU's timer and stays at ring 3 until well after it
-// has fired. The interrupt then arrives at ring 3, the CPU switches to the
-// stack named in the task state segment, the handler acknowledges it and
-// the stay continues.
+// has fired. The interrupt then arrives at ring 3: the CPU switches to the
+// stack named in the task state segment, the stay ends with the interrupt's
+// vector, the handler acknowledges it, and a second stay continues the stub
+// where it was.
 func (p *prober) interrupt() {
-	const name = "a device interrupt at ring 3 is handled and the stay continues"
+	const name = "a device interrupt at ring 3 ends the stay, is handled, and the stub continues"
 	code := (*[pageSize]byte)(unsafe.Pointer(p.u.code))
 	for _, count := range []uint32{50_000_000, 400_000_000, 3_200_000_000} {
 		code[stubSpin+1] = byte(count)
@@ -299,16 +352,17 @@ func (p *prober) interrupt() {
 		var st timerState
 		start := time.Now()
 		p.ran(timerStay(&r, 20_000, &st))
-		stay := time.Since(start)
+		total := time.Since(start)
 		if r.Vector == 0 {
 			p.check(name, false, "this CPU's timer is not set up as a one-shot interrupt: lvt=%#x", st.lvt)
 			return
 		}
-		if st.left != 0 {
+		if st.vector == VectorSyscall {
 			continue // the stub finished before the timer did; stay longer
 		}
-		p.check(name, r.Vector == VectorSyscall && !st.pending && !st.inService,
-			"stay=%v vector=%#x timer fired, pending=%v in service=%v", stay, r.Vector, st.pending, st.inService)
+		p.check(name, st.vector == uint64(st.lvt&0xff) && r.Vector == VectorSyscall && r.RIP == userCodeVA+stubSpin+11 && !st.pending && !st.inService,
+			"the stay ended with vector %#x (timer is %#x; %d other interrupts before), then vector %#x at rip %#x after %v; pending=%v in service=%v",
+			st.vector, st.lvt&0xff, st.others, r.Vector, r.RIP, total, st.pending, st.inService)
 		return
 	}
 	p.check(name, false, "the timer did not fire during the longest stay")
@@ -370,10 +424,12 @@ func (p *prober) timings() {
 	p.time("enter with SYSRET, back in Go + page tables switched twice, cache flushed", tripN,
 		func(n int) { p.trips(n, 1, root) })
 
-	// With identifiers the stub's tables get number 1 and the cache is
-	// kept. The CPUs that run this keep the feature enabled.
+	// With identifiers the cache is kept. The stub's tables get number
+	// 2 (threads of a Space use 1), and they never change, so whatever a
+	// CPU still holds under that number is right. The CPUs that run this
+	// keep the feature enabled.
 	if info.Offered["pcid"] && readCR3()&0xfff == 0 {
-		tagged := root | 1 | 1<<63
+		tagged := root | 2 | 1<<63
 		p.time("SYSCALL and SYSRET + page tables switched twice, cache kept (PCID)", fastN,
 			func(n int) { p.fast(n, fastSwitchCR3, tagged) })
 		p.time("enter with SYSRET, back in Go + page tables switched twice, cache kept (PCID)", tripN,
