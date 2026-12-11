@@ -62,12 +62,12 @@ func installMSIXIDT() {
 	//   12-15: reserved/zero
 	isrAddrVal := uint64(isrTrampolineAddr())
 
-	// We pick up the current code segment selector from the
-	// currently-active UEFI GDT. UEFI leaves CS pointing at a valid
-	// flat 64-bit ring-0 descriptor, so reading CS and reusing it
-	// keeps us in the same code segment.
+	// The code segment is the one of the descriptor table that
+	// ring3.InstallCPU loaded. If that did not happen it is the
+	// firmware's, which is a flat 64-bit ring 0 segment as well.
 	cs := readCS()
 	fillIDT(buf, cs, 32, isrAddrVal)
+	setExceptionGates(buf, cs)
 
 	idtBaseAddr = uint64(addr)
 	idtLimit = uint16(totalBytes - 1)

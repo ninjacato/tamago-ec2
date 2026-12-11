@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"github.com/usbarmory/tamago/soc/amazon/ena"
+
+	"github.com/ninjacato/tamago-ec2/ring3"
 )
 
 const (
@@ -143,16 +145,14 @@ func wakeIdle(urgent bool) {
 const bspHalted = 1 << 62
 
 // apCodeSelector is the flat 64-bit code segment in the GDT that the smp
-// package gives every AP.
-const apCodeSelector = 8
+// package gives every AP, and in the one ring3.InstallCPU replaces it with.
+const apCodeSelector = ring3.KernelCode
 
 func currentG() uintptr
-func interruptsEnabled() bool
 func haltUntilInterrupt()
 func wakeHaltedCPUs()
 func rdtsc() uint64
 func idleTimerTrampolineAddr() uintptr
-func apFaultAddr() uintptr
 func ioTrampolineAddr() uintptr
 
 // fillIDT writes interrupt gates for vectors first..255 into a 256-entry
@@ -186,8 +186,20 @@ func setIDTGate(buf []byte, v int, cs uint16, addr uint64) {
 	binary.LittleEndian.PutUint32(entry[8:], uint32(addr>>32))
 }
 
+// setExceptionGates points vectors 0 to 31 at the exception handlers of the
+// ring3 package. A CPU exception at ring 0 is logged to the serial port and
+// restarts the machine. Three vectors run on stacks of their own, which the
+// task state segment that ring3.InstallCPU loads provides.
+func setExceptionGates(buf []byte, cs uint16) {
+	for v := 0; v < 32; v++ {
+		handler, ist := ring3.ExceptionGate(v)
+		setIDTGate(buf, v, cs, uint64(handler))
+		buf[v*16+4] = ist
+	}
+}
+
 // setupIdleTimer measures the LAPIC timer rate and arms the BSP's timer LVT.
-// It also builds the IDT the APs load the first time they go idle. Call on
+// It also builds the IDT the APs load when they start. Call on
 // the BSP after the LAPIC is enabled and before interrupts are.
 func setupIdleTimer() {
 	bspAPICID = read32(lapicIDReg) >> 24
@@ -208,9 +220,7 @@ func setupIdleTimer() {
 	addr := (uintptr(unsafe.Pointer(&apIDTStorage[0])) + 15) &^ uintptr(15)
 	offset := addr - uintptr(unsafe.Pointer(&apIDTStorage[0]))
 	buf := apIDTStorage[offset : offset+4096]
-	for v := 0; v < 32; v++ {
-		setIDTGate(buf, v, apCodeSelector, uint64(apFaultAddr()))
-	}
+	setExceptionGates(buf, apCodeSelector)
 	fillIDT(buf, apCodeSelector, 32, uint64(isrTrampolineAddr()))
 	binary.LittleEndian.PutUint16(apIDTPointer[0:], 4095)
 	binary.LittleEndian.PutUint64(apIDTPointer[2:], uint64(addr))
@@ -228,10 +238,14 @@ func installIdle() {
 
 var haltWhenIdle bool
 
-// setupAPInterrupts runs on an AP the first time it goes idle. The AP still
-// has interrupts disabled and its startup IDT, which only covers exceptions.
-// It must not allocate, block or print.
+// setupAPInterrupts runs on an AP when the runtime gives it its thread,
+// before any other Go code runs there (smp.APSetup). The AP has interrupts
+// disabled and its startup IDT, which only covers exceptions. It must not
+// allocate, block or print.
+//
+//go:nosplit
 func setupAPInterrupts() {
+	ring3.InstallCPU()
 	idt_lidt(uintptr(unsafe.Pointer(&apIDTPointer[0])))
 	write32(lapicSVRReg, 0x1ff) // software-enable, spurious vector 255
 	write32(lapicTimerDivReg, lapicDivide16)
@@ -259,9 +273,6 @@ func idle(pollUntil int64) {
 		}
 		if owner == 0 && c.g0.CompareAndSwap(0, g0) {
 			// First idle call on this CPU.
-			if !interruptsEnabled() {
-				setupAPInterrupts()
-			}
 			id := read32(lapicIDReg) >> 24
 			haltAPIC[slot] = id
 			c.bsp = id == bspAPICID

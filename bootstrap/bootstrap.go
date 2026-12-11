@@ -41,6 +41,7 @@ import (
 	"github.com/ninjacato/tamago-ec2/dhcp"
 	"github.com/ninjacato/tamago-ec2/internal/ssmenv"
 	"github.com/ninjacato/tamago-ec2/internal/tcpseg"
+	"github.com/ninjacato/tamago-ec2/ring3"
 	"github.com/ninjacato/tamago-ec2/smp"
 )
 
@@ -401,12 +402,21 @@ func setupENABars(dev *ena.Device) error {
 }
 
 func setupBSPInterrupts() {
+	if !ring3.InstallCPU() {
+		log.Printf("ring3: no descriptor table for the boot CPU")
+	}
 	installMSIXIDT()
+	// From here on a nil pointer dereference is a page fault, which the
+	// handlers just installed report before they reset the machine.
+	if err := ring3.UnmapZeroPage(); err != nil {
+		log.Printf("ring3: the zero page stays mapped: %v", err)
+	}
 	maskAllIOAPIC()
 	x64.AMD64.LAPIC.Enable()
 	maskAllLAPICLVT()
 	setLAPICSpuriousVector()
 	setupIdleTimer()
+	smp.APSetup = setupAPInterrupts
 	sti()
 }
 

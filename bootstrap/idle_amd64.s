@@ -8,15 +8,6 @@ TEXT ·currentG(SB),NOSPLIT|NOFRAME,$0-8
 	MOVQ AX, ret+0(FP)
 	RET
 
-// func interruptsEnabled() bool
-TEXT ·interruptsEnabled(SB),NOSPLIT,$0-1
-	PUSHFQ
-	POPQ AX
-	SHRQ $9, AX
-	ANDQ $1, AX
-	MOVB AX, ret+0(FP)
-	RET
-
 // func haltUntilInterrupt()
 //
 // STI takes effect after the following instruction, so no interrupt can be
@@ -36,21 +27,6 @@ TEXT idleTimerTrampoline<>(SB),NOSPLIT|NOFRAME,$0
 
 TEXT ·idleTimerTrampolineAddr(SB),NOSPLIT,$0-8
 	MOVQ $idleTimerTrampoline<>(SB), AX
-	MOVQ AX, ret+0(FP)
-	RET
-
-// An exception on an AP is terminal: mark the serial log and stop the CPU.
-TEXT apFault<>(SB),NOSPLIT|NOFRAME,$0
-	CLI
-	MOVW $0x3f8, DX
-	MOVB $'!', AX
-	OUTB
-faultHalt:
-	HLT
-	JMP faultHalt
-
-TEXT ·apFaultAddr(SB),NOSPLIT,$0-8
-	MOVQ $apFault<>(SB), AX
 	MOVQ AX, ret+0(FP)
 	RET
 
