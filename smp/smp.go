@@ -45,6 +45,13 @@ type mailbox struct {
 	bootstrapStack [512]byte // valid stack before the runtime dispatches an M
 }
 
+// APSetup, if not nil when the secondary CPUs are started, runs on each of
+// them once, when the runtime gives the CPU its thread and before any other
+// Go code runs there. It is called on the thread's system stack with
+// interrupts disabled and without a P: it must be nosplit and must not
+// allocate, block or print. It may enable interrupts.
+var APSetup func()
+
 var (
 	workers    []mailbox
 	bootSlot   *mailbox // only republished after the previous AP acknowledges entry
@@ -124,6 +131,10 @@ func StartWithBSPSetup(setup func(*uefi.MemoryMap) error) (int, error) {
 			[]uint64{uefi.AllocateMaxAddress, uefi.EfiLoaderCode, 1, address(&sipiPage)})
 		if status != 0 {
 			return 0, fmt.Errorf("allocate SIPI page: %#x", status)
+		}
+		if sipiPage == 0 {
+			// Callers unmap the first page to catch nil pointers.
+			return 0, fmt.Errorf("firmware gave page 0 as the SIPI page")
 		}
 		if !preparePage(uintptr(sipiPage)) {
 			_ = x64.UEFI.Boot.FreePages(sipiPage, uefi.PageSize)

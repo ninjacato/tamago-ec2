@@ -149,6 +149,20 @@ parked:
 	MOVL $0xc0000100,CX
 	WRMSR
 	XORQ BP,BP
+	// Per-CPU set-up of the kernel, as a Go function value: context in
+	// DX, g in R14, X15 zero. No register survives the call.
+	MOVQ ·APSetup(SB),DX
+	TESTQ DX,DX
+	JZ nosetup
+	SUBQ $16,SP
+	MOVQ SI,(SP)
+	XORPS X15,X15
+	MOVQ (DX),AX
+	CALL AX
+	MOVQ (SP),SI
+	ADDQ $16,SP
+	XORQ BP,BP
+nosetup:
 	CALL mailbox_pc(SI)
 halt:
 	CLI
