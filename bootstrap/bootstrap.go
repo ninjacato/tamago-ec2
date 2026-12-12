@@ -247,6 +247,7 @@ func Run(start func()) {
 		fatal("netstack failed")
 	}
 	net.SocketFunc = iface.Socket
+	SetServiceStack(iface.Stack)
 	netDev.Store(dev)
 	netNIC.Store(nic)
 	dns := lease.DNS

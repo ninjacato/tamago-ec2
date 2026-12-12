@@ -79,11 +79,22 @@ TEXT ·sysExit(SB),NOSPLIT,$0-4
 	SYSCALL
 	JMP	-2(PC)	// not reached
 
-// func sysWait(ns int64)
-TEXT ·sysWait(SB),NOSPLIT,$0-8
+// func sysWait(ns int64, seen uint32)
+TEXT ·sysWait(SB),NOSPLIT,$0-12
 	MOVQ	ns+0(FP), DI
+	MOVL	seen+8(FP), SI
 	MOVL	$SYS_wait, AX
 	SYSCALL
+	RET
+
+// func Syscall(nr, a, b, c uintptr) uintptr
+TEXT ·Syscall(SB),NOSPLIT,$0-40
+	MOVQ	nr+0(FP), AX
+	MOVQ	a+8(FP), DI
+	MOVQ	b+16(FP), SI
+	MOVQ	c+24(FP), DX
+	SYSCALL
+	MOVQ	AX, ret+32(FP)
 	RET
 
 // func sysWake()

@@ -18,6 +18,7 @@ package user
 
 import (
 	"runtime"
+	"runtime/debug"
 	"runtime/goos"
 	"sync/atomic"
 	"unsafe"
@@ -41,12 +42,31 @@ var ramStackOffset uint64 = 0x100
 func sysWrite(buf *byte, n int)
 func sysExit(code int32)
 func sysThreadCreate(a, b, c unsafe.Pointer) int
-func sysWait(ns int64)
+func sysWait(ns int64, seen uint32)
 func sysWake()
 func sysRandom(buf *byte, n int)
 func infoWord(offset uintptr) uint64
 func currentG() uintptr
 func clock() int64
+
+// Syscall makes a system call of package abi and returns its result. It is
+// for packages that sit on top of this one (user/socket); programs have no
+// use for it.
+func Syscall(nr, a, b, c uintptr) uintptr
+
+// Info returns the eight bytes at an abi.Info* offset of the kernel's
+// information page.
+func Info(offset uintptr) uint64 { return infoWord(offset) }
+
+// poller is what SetPoller installed.
+var poller func() (seen uint32, woke bool)
+
+// SetPoller installs the function that reads the kernel's event ring. A
+// thread calls it when it has nothing to run, on the scheduler's stack: it
+// must not block, allocate or use much stack. It returns how many of the
+// ring's entries have been read, and whether it made a goroutine runnable.
+// Call SetPoller before the first socket exists, from an init function.
+func SetPoller(f func() (seen uint32, woke bool)) { poller = f }
 
 // nanotime reads the time-stamp counter and scales it with the values in
 // the information page, as the kernel does for its own clock. No system
@@ -128,6 +148,14 @@ func init() {
 	if n := Threads(); n > 1 {
 		runtime.GOMAXPROCS(n)
 	}
+	// The service's memory is its own and of fixed size. Go's default,
+	// to collect whenever the heap has doubled, makes a service with a
+	// few megabytes of live data collect a hundred times a second under
+	// load. So the collector runs when half the memory is in use
+	// instead. A service that wants otherwise calls the same two
+	// functions itself.
+	debug.SetMemoryLimit(int64(infoWord(abi.InfoRAMSize) / 2))
+	debug.SetGCPercent(-1)
 }
 
 // task starts a thread for the runtime. The runtime hands over a stack, but
@@ -153,12 +181,15 @@ const (
 	// before it asks the kernel to wait. The kernel keeps a CPU awake
 	// for a while after its last work in any case, so this is short.
 	idleSpinNS = 0
-	// idleMaxWaitNS bounds one wait. A waiting thread is woken when the
-	// runtime needs every thread (to stop the world, for example), but
-	// it only notices a goroutine made runnable by another thread when
-	// its wait ends. The thread that made it runnable usually runs it
-	// sooner itself; the kernel's own idle loop makes the same trade.
-	idleMaxWaitNS = 1_000_000
+	// A waiting thread is woken when the runtime needs every thread (to
+	// stop the world, for example) and when the kernel has an event for
+	// the service. It only notices a goroutine made runnable by another
+	// thread when its wait ends; the kernel ends the wait after
+	// abi.WaitShareNS while another thread runs. The thread that made
+	// the goroutine runnable usually runs it sooner itself; the kernel's
+	// own idle loop makes the same trade. With every thread waiting,
+	// nothing but a timer, an event or a wake can bring work, so the
+	// wait is as long as the next timer allows.
 	// Waits shorter than idleMinWaitNS are not worth a system call.
 	idleMinWaitNS = 5_000
 	// Two idle calls further apart than idleGapNS mean the thread ran
@@ -215,7 +246,14 @@ func idle(until int64) {
 	if now-t.since < idleSpinNS {
 		return
 	}
-	wait := int64(idleMaxWaitNS)
+	var seen uint32
+	if poller != nil {
+		var woke bool
+		if seen, woke = poller(); woke {
+			return
+		}
+	}
+	wait := int64(abi.MaxWaitNS)
 	if until != 0 && until-now < wait {
 		wait = until - now
 	}
@@ -229,10 +267,15 @@ func idle(until int64) {
 	// receives before the wait is kept for it.
 	atomic.AddInt32(&waiters, 1)
 	if atomic.LoadUint32(&wakeSeq) == seq {
-		sysWait(wait)
+		sysWait(wait, seen)
 	}
 	atomic.AddInt32(&waiters, -1)
 	t.lastCall = nanotime()
+	if poller != nil {
+		// What ended the wait is most likely an event: pass it on
+		// before the scheduler looks for work.
+		poller()
+	}
 }
 
 // wakeIdle is goos.WakeIdle. It runs on any stack, with scheduler locks

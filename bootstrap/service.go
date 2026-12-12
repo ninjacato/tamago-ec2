@@ -6,16 +6,23 @@
 package bootstrap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
 	"runtime"
+	"sync/atomic"
 
 	"github.com/usbarmory/go-boot/uefi"
 	"github.com/usbarmory/go-boot/uefi/x64"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/ninjacato/tamago-ec2/proc"
+	"github.com/ninjacato/tamago-ec2/proc/netstack"
 	"github.com/ninjacato/tamago-ec2/ring3"
+	"github.com/ninjacato/tamago-ec2/user/abi"
 )
 
 // ServiceMemory is the amount of physical memory, in bytes, to set aside
@@ -77,11 +84,37 @@ func reserveService() {
 	log.Printf("service memory: %d MiB at %#x", size>>20, addr)
 }
 
+// ServiceOptions is what the application decides about a service.
+type ServiceOptions struct {
+	// Output receives what the service prints.
+	Output func(text []byte)
+	// Listen lists the TCP ports the service may listen on.
+	Listen []uint16
+	// Dial reports whether the service may connect to an address. Nil
+	// means nowhere.
+	Dial func(to netip.AddrPort) bool
+	// DialName reports whether the service may connect to a host by
+	// name. The kernel resolves the name and connects to the address it
+	// gets, without asking Dial. Nil means no names.
+	DialName func(host string, port uint16) bool
+	// Resolve replaces the kernel's resolver for the service's names.
+	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
+	// Sockets is the most sockets the service may have open at a time.
+	// Zero means 1024.
+	Sockets int
+	// Profile and NoYield are proc.Config's.
+	Profile bool
+	NoYield bool
+}
+
+// serviceNetwork makes the sockets of services from the kernel's network
+// stack. It is set when the stack is up.
+var serviceNetwork proc.Network
+
 // StartService loads the ELF image of a program built with package user
-// into the memory set aside with ServiceMemory and runs it at ring 3.
-// output receives what the service prints. Only one service can run at a
-// time: the memory is cleared and reused.
-func StartService(image []byte, output func(text []byte)) (*proc.Process, error) {
+// into the memory set aside with ServiceMemory and runs it at ring 3. Only
+// one service can run at a time: the memory is cleared and reused.
+func StartService(image []byte, opt ServiceOptions) (*proc.Process, error) {
 	if serviceMemory.Size == 0 {
 		return nil, errors.New("no memory was set aside for a service: set ServiceMemory before Run")
 	}
@@ -94,15 +127,56 @@ func StartService(image []byte, output func(text []byte)) (*proc.Process, error)
 	if !ring3.KernelMaps(uint64(serviceMemory.Addr), serviceMemory.Size) {
 		return nil, fmt.Errorf("the kernel's page tables do not map the service's memory at %#x", serviceMemory.Addr)
 	}
+	resolve := opt.Resolve
+	if resolve == nil {
+		resolve = resolveName
+	}
 	return proc.Start(image, serviceMemory, proc.Config{
 		Threads: runtime.GOMAXPROCS(0),
 		Clock: func() (float64, int64) {
 			return x64.AMD64.TimerMultiplier, x64.AMD64.TimerOffset
 		},
-		Output: output,
+		Output: opt.Output,
 		// A CPU that runs threads all the time never reaches the
 		// idle hook, which otherwise passes device interrupts on to
 		// the receive loop.
 		AfterInterrupt: func() { deliverIOWake() },
+		WakeCPUs: func() {
+			atomic.AddUint32(&wakeSeq, 1)
+			wakeHaltedCPUs()
+		},
+		Network:  serviceNetwork,
+		Listen:   opt.Listen,
+		Dial:     opt.Dial,
+		DialName: opt.DialName,
+		Resolve:  resolve,
+		Sockets:  opt.Sockets,
+		Profile:  opt.Profile,
+		NoYield:  opt.NoYield,
 	})
+}
+
+// SetServiceStack makes s the network stack that services get their
+// sockets from. The bootstrap calls it with its own stack; a kernel that
+// builds a stack itself, as the tests do, calls it before StartService.
+func SetServiceStack(s *stack.Stack) {
+	serviceNetwork = &netstack.Network{Stack: s}
+}
+
+// resolveName resolves a host name for a service with the kernel's own
+// resolver, the one the DHCP lease configured.
+func resolveName(ctx context.Context, host string) ([]netip.Addr, error) {
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err == nil {
+		return addrs, nil
+	}
+	var de *net.DNSError
+	switch {
+	case errors.As(err, &de) && de.IsNotFound:
+		return nil, proc.Errno(abi.ErrNoName)
+	case errors.As(err, &de) && de.IsTimeout:
+		return nil, proc.Errno(abi.ErrTimedOut)
+	}
+	// The name may well exist: the resolver could not tell.
+	return nil, proc.Errno(abi.ErrHostUnreach)
 }
