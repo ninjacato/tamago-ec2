@@ -61,6 +61,19 @@ type Network interface {
 	Dial(to netip.AddrPort) (Socket, error)
 }
 
+// NameDialer is a Network that wants to know the host name a connection is
+// made for, because it treats destinations differently (package
+// proc/tlsnet). to is the address the kernel resolved the name to.
+type NameDialer interface {
+	DialName(host string, to netip.AddrPort) (Socket, error)
+}
+
+// PeerSocket is a Socket of a connection on which the kernel has
+// established who the peer is. ok is false while that is not so.
+type PeerSocket interface {
+	Peer() (service, protocol string, certificate []byte, ok bool)
+}
+
 // Socket is a TCP socket that never blocks. Its errors are Errno values.
 // Read, Write and Accept return ErrWouldBlock when they cannot proceed; the
 // caller then finds out when to try again with Notify and Ready.

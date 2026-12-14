@@ -157,6 +157,18 @@ const (
 	// address (ErrAccess). ErrAgain from the call itself means that too
 	// many names are being resolved at the moment.
 	SysDialName = 25
+	// SysSockPeer(handle, buf, n) tells who the peer of a connection is
+	// that the kernel protects with TLS: the kernel has completed the
+	// handshake and accepted the peer before the service sees the
+	// connection. It writes to buf, if all of it fits in n bytes:
+	// the length of the peer's service name (2 bytes, little-endian),
+	// the length of the application protocol that was agreed on (2
+	// bytes), the length of the peer's certificate (4 bytes), then the
+	// name, the protocol and the certificate (DER). It returns the
+	// number of bytes all of it takes, also when n is too small.
+	// ErrNotConn means the connection is not one the kernel protects,
+	// or is not established.
+	SysSockPeer = 26
 )
 
 // SockAddrs is the size of the addresses of a socket as SysAccept and
@@ -209,4 +221,6 @@ const (
 	MaxIO = 1 << 20
 	// MaxName is the longest host name SysDialName takes.
 	MaxName = 253
+	// MaxPeer is the most SysSockPeer writes.
+	MaxPeer = 64 << 10
 )

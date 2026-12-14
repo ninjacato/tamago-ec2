@@ -53,6 +53,9 @@ func init() {
 // out the lowest free ones and allows a service far fewer sockets.
 const maxHandles = 1 << 16
 
+// topHandle is the highest handle seen so far.
+var topHandle atomic.Int64
+
 // fd is a socket: a connection or a listener.
 type fd struct {
 	h int
@@ -164,6 +167,12 @@ func newFD(h int) (*fd, error) {
 	}
 	f := &fd{h: h, rd: make(chan struct{}, 1), wr: make(chan struct{}, 1), closed: make(chan struct{})}
 	fds[h].Store(f)
+	for {
+		top := topHandle.Load()
+		if int64(h) <= top || topHandle.CompareAndSwap(top, int64(h)) {
+			break
+		}
+	}
 	return f, nil
 }
 
@@ -347,7 +356,10 @@ func tcpAddrs(b *[abi.SockAddrs]byte) (local, remote *net.TCPAddr) {
 func (f *fd) loadAddrs() {
 	var b [abi.SockAddrs]byte
 	if _, e := call(abi.SysSockAddrs, uintptr(f.h), uintptr(unsafe.Pointer(&b)), 0); e == 0 {
-		f.local, f.remote = tcpAddrs(&b)
+		local, remote := tcpAddrs(&b)
+		f.mu.Lock()
+		f.local, f.remote = local, remote
+		f.mu.Unlock()
 	}
 }
 
@@ -376,7 +388,9 @@ func (l listener) Accept() (net.Conn, error) {
 			if err != nil {
 				return nil, err
 			}
+			c.mu.Lock()
 			c.local, c.remote = tcpAddrs(addrs)
+			c.mu.Unlock()
 			return c, nil
 		}
 		if e != syscall.EAGAIN {

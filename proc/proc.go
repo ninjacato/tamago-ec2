@@ -595,7 +595,7 @@ func (t *thread) syscall() bool {
 		}
 
 	case abi.SysListen, abi.SysAccept, abi.SysDial, abi.SysRecv, abi.SysSend,
-		abi.SysShutdown, abi.SysClose, abi.SysSockAddrs, abi.SysSockError, abi.SysDialName:
+		abi.SysShutdown, abi.SysClose, abi.SysSockAddrs, abi.SysSockError, abi.SysDialName, abi.SysSockPeer:
 		ret = p.socketCall(r.RAX, a, b, r.RDX)
 
 	default:

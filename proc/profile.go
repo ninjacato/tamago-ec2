@@ -60,7 +60,8 @@ var callNames = map[int]string{
 	abi.SysRandom: "random", abi.SysListen: "listen", abi.SysAccept: "accept",
 	abi.SysDial: "dial", abi.SysRecv: "recv", abi.SysSend: "send",
 	abi.SysShutdown: "shutdown", abi.SysClose: "close", abi.SysSockAddrs: "addrs",
-	abi.SysSockError: "sockerror", abi.SysDialName: "dial-name", profSlots - 1: "other",
+	abi.SysSockError: "sockerror", abi.SysDialName: "dial-name",
+	abi.SysSockPeer: "peer", profSlots - 1: "other",
 }
 
 // Profile returns the service's profile, or nil unless Config.Profile was

@@ -107,7 +107,11 @@ func (n *nameSocket) run() {
 					err = Errno(abi.ErrAccess)
 					continue
 				}
-				s, err = n.net.Dial(netip.AddrPortFrom(a, n.port))
+				if nd, ok := n.net.(NameDialer); ok {
+					s, err = nd.DialName(n.host, netip.AddrPortFrom(a, n.port))
+				} else {
+					s, err = n.net.Dial(netip.AddrPortFrom(a, n.port))
+				}
 				break
 			}
 		}
@@ -182,6 +186,16 @@ func (n *nameSocket) Addrs() (local, remote netip.AddrPort) {
 		return s.Addrs()
 	}
 	return
+}
+
+// Peer implements PeerSocket.
+func (n *nameSocket) Peer() (service, protocol string, certificate []byte, ok bool) {
+	if s := n.inner.Load(); s != nil {
+		if ps, isPeer := s.Socket.(PeerSocket); isPeer {
+			return ps.Peer()
+		}
+	}
+	return "", "", nil, false
 }
 
 func (n *nameSocket) Close() {

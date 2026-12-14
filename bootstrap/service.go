@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync/atomic"
 
 	"github.com/usbarmory/go-boot/uefi"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/ninjacato/tamago-ec2/proc"
 	"github.com/ninjacato/tamago-ec2/proc/netstack"
+	"github.com/ninjacato/tamago-ec2/proc/tlsnet"
 	"github.com/ninjacato/tamago-ec2/ring3"
 	"github.com/ninjacato/tamago-ec2/user/abi"
 )
@@ -102,6 +104,10 @@ type ServiceOptions struct {
 	// Sockets is the most sockets the service may have open at a time.
 	// Zero means 1024.
 	Sockets int
+	// TLS makes the kernel speak TLS for the service on the ports and
+	// to the destinations it names (package proc/tlsnet). The ports
+	// must also be in Listen and the destinations allowed by DialName.
+	TLS *tlsnet.Config
 	// Profile and NoYield are proc.Config's.
 	Profile bool
 	NoYield bool
@@ -131,6 +137,22 @@ func StartService(image []byte, opt ServiceOptions) (*proc.Process, error) {
 	if resolve == nil {
 		resolve = resolveName
 	}
+	network := serviceNetwork
+	if opt.TLS != nil {
+		if network == nil {
+			return nil, errors.New("TLS for a service needs the network")
+		}
+		for port := range opt.TLS.Listen {
+			if !slices.Contains(opt.Listen, port) {
+				return nil, fmt.Errorf("TLS port %d is not among the ports the service may listen on", port)
+			}
+		}
+		n, err := tlsnet.New(network, *opt.TLS)
+		if err != nil {
+			return nil, err
+		}
+		network = n
+	}
 	return proc.Start(image, serviceMemory, proc.Config{
 		Threads: runtime.GOMAXPROCS(0),
 		Clock: func() (float64, int64) {
@@ -145,7 +167,7 @@ func StartService(image []byte, opt ServiceOptions) (*proc.Process, error) {
 			atomic.AddUint32(&wakeSeq, 1)
 			wakeHaltedCPUs()
 		},
-		Network:  serviceNetwork,
+		Network:  network,
 		Listen:   opt.Listen,
 		Dial:     opt.Dial,
 		DialName: opt.DialName,

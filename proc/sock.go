@@ -417,6 +417,34 @@ func (p *Process) socketCall(nr, a, b, c uint64) uint64 {
 		putAddrs(buf, k.s)
 		return 0
 
+	case abi.SysSockPeer:
+		ps, ok := k.s.(PeerSocket)
+		if !ok {
+			return errno(abi.ErrNotConn)
+		}
+		service, protocol, cert, ok := ps.Peer()
+		if !ok {
+			return errno(abi.ErrNotConn)
+		}
+		need := uint64(8 + len(service) + len(protocol) + len(cert))
+		if len(service) > 0xffff || len(protocol) > 0xffff || need > abi.MaxPeer {
+			return errno(abi.ErrIO)
+		}
+		if c < need {
+			return need
+		}
+		buf, ok := p.userBuffer(b, need)
+		if !ok {
+			return errno(abi.ErrFault)
+		}
+		binary.LittleEndian.PutUint16(buf, uint16(len(service)))
+		binary.LittleEndian.PutUint16(buf[2:], uint16(len(protocol)))
+		binary.LittleEndian.PutUint32(buf[4:], uint32(len(cert)))
+		n := 8 + copy(buf[8:], service)
+		n += copy(buf[n:], protocol)
+		copy(buf[n:], cert)
+		return need
+
 	case abi.SysSockError:
 		for try := 0; ; try++ {
 			err := k.s.Err()
