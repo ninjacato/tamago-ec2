@@ -30,7 +30,6 @@ import (
 	"github.com/usbarmory/tamago/dma"
 	"github.com/usbarmory/tamago/soc/amazon/ena"
 	"github.com/usbarmory/tamago/soc/intel/pci"
-	vnet "github.com/usbarmory/virtio-net"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -443,9 +442,9 @@ var mtuLimit = "9001"
 
 // bringUpNetstack creates the stack on nic. mtu is the IP MTU, without the
 // Ethernet header.
-func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease, mtu uint32) (*vnet.Interface, error) {
-	s := stack.New(vnet.DefaultStackOptions)
-	iface := &vnet.Interface{Stack: s, NICID: vnet.NICID}
+func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease, mtu uint32) (*netInterface, error) {
+	s := stack.New(stackOptions())
+	iface := &netInterface{Stack: s, NICID: stackNICID}
 
 	linkAddr, err := tcpip.ParseMACAddress(mac.String())
 	if err != nil {
@@ -486,7 +485,7 @@ func bringUpNetstack(nic *ena.NIC, mac net.HardwareAddr, lease *dhcp.Lease, mtu 
 			NIC:         iface.NICID,
 		},
 	})
-	if err := iface.EnableICMP(); err != nil {
+	if err := iface.enableICMP(); err != nil {
 		return nil, fmt.Errorf("EnableICMP: %w", err)
 	}
 

@@ -34,7 +34,7 @@ var Logf = func(string, ...any) {}
 
 // RawEthDev is the minimum interface the DHCP client needs from a board's
 // raw Ethernet device: send a frame, and install a frame callback for
-// incoming frames. Microvm wraps virtio-net.Net; UEFI wraps a thin
+// incoming frames. Microvm wraps a virtio network device; UEFI wraps a thin
 // SNP-backed adapter. The DHCP client clears the RX handler on return.
 type RawEthDev interface {
 	// Tx sends one Ethernet frame (header + payload).

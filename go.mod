@@ -35,7 +35,6 @@ require (
 	github.com/insomniacslk/dhcp v0.0.0-20240129002554-15c9b8791914
 	github.com/usbarmory/go-boot v1.6.2
 	github.com/usbarmory/tamago v1.26.3-0.20260409140542-814a9cbc1ddf
-	github.com/usbarmory/virtio-net v0.0.0-20250916125519-733a429bd100
 	gvisor.dev/gvisor v0.0.0-20260224225140-573d5e7127a8
 )
 
