@@ -14,9 +14,10 @@
 #                  built from the fork below; `make toolchain` does that.
 #   TAMAGO_GO_DIR  Where `make toolchain` puts the toolchain.
 #   TAMAGO_GO_REPO, TAMAGO_GO_REF
-#                  Toolchain source. The upstream tamago-go 1.26.2 runtime
-#                  can crash at the end of a garbage collection; this
-#                  branch carries the fix.
+#                  Toolchain source: tamago-go 1.27.5 with the runtime
+#                  changes this project needs. The upstream runtime
+#                  lacks them; with 1.26.2 it could crash at the end
+#                  of a garbage collection.
 #   OBJCOPY        GNU objcopy (used to convert the Go ELF to PE32+).
 
 REGION        ?= us-west-2
@@ -26,7 +27,7 @@ SECURITY_GROUP_ID ?=
 NAME          ?= tamago-ec2
 IMG_SIZE_MB   ?= 64
 TAMAGO_GO_REPO ?= https://github.com/ninjacato/tamago-go
-TAMAGO_GO_REF  ?= tamago-ec2
+TAMAGO_GO_REF  ?= tamago-ec2-go1.27.5
 TAMAGO_GO_DIR  ?= $(or $(XDG_CACHE_HOME),$(HOME)/.cache)/tamago-go/tamago-go-ec2
 TAMAGO        ?= $(TAMAGO_GO_DIR)/bin/go
 OBJCOPY       ?= $(shell command -v objcopy 2>/dev/null || command -v gobjcopy 2>/dev/null)

@@ -1,14 +1,14 @@
 module github.com/ninjacato/tamago-ec2
 
-go 1.26.2
+go 1.27.5
 
-// Pin the UEFI startup fix compatible with Go 1.26.2.
+// Pin the UEFI startup fix (reserves memory before the Go runtime starts).
 replace github.com/usbarmory/go-boot => github.com/ninjacato/go-boot v0.0.0-20261207134241-84585594d5fb
 
 // The ENA driver lives in soc/amazon/ena under the github.com/usbarmory/tamago
 // import path. The fork at github.com/ninjacato/tamago tracks an "ena" branch
 // that has the driver; the replace below pins that exact commit.
-replace github.com/usbarmory/tamago => github.com/ninjacato/tamago v0.0.0-20261209135057-8db020a41c6d
+replace github.com/usbarmory/tamago => github.com/ninjacato/tamago v0.0.0-20261214131144-97d243bccb01
 
 // The insomniacslk/dhcp library does not ship a GOOS=tamago build of its
 // `interfaces` subpackage. The vendored shim here provides a tamago build

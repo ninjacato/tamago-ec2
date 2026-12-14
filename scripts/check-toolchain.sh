@@ -1,10 +1,11 @@
 #!/bin/sh
 # Refuses a Go toolchain whose runtime lacks the changes this project
-# needs. They are on branch tamago-ec2 of github.com/ninjacato/tamago-go:
+# needs. They are on branch tamago-ec2-go1.27.5 of
+# github.com/ninjacato/tamago-go:
 #
 #   - a fix for a crash at the end of a garbage collection ("TamaGo
 #     requested more threads than online CPUs"), which the upstream
-#     tamago-go 1.26.2 runtime has;
+#     tamago-go 1.26.2 runtime had (not rechecked on 1.27.5);
 #   - the hook that lets a busy CPU wake a halted one;
 #   - calls to that hook for a goroutine that is running, with which the
 #     kernel fetches a CPU back from ring 3. Without them a garbage
@@ -41,6 +42,6 @@ else
 fi
 
 echo "       Run 'make toolchain' to build the right one, or set TAMAGO to a" >&2
-echo "       toolchain built from branch tamago-ec2 of" >&2
+echo "       toolchain built from branch tamago-ec2-go1.27.5 of" >&2
 echo "       https://github.com/ninjacato/tamago-go." >&2
 exit 1

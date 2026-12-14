@@ -11,16 +11,16 @@ HTTP listener reports readiness.
 
 ## Prerequisites
 
-- The TamaGo Go 1.26.2 toolchain built from branch `tamago-ec2` of
+- The TamaGo Go 1.27.5 toolchain built from branch `tamago-ec2-go1.27.5` of
   [ninjacato/tamago-go](https://github.com/ninjacato/tamago-go). Run
   `make toolchain` to fetch and build it into the user cache, where the
   Makefile looks by default. It needs a Go 1.24.6 or later compiler on
   `PATH` and takes a few minutes. Set `TAMAGO` to the absolute path of
   the compiler if it is built elsewhere.
 
-  Do not use the upstream `tamago-go1.26.2` toolchain. Its runtime can
+  Do not use the upstream `tamago-go` toolchain. The 1.26.2 runtime could
   crash at the end of a garbage collection with `TamaGo requested more
-  threads than online CPUs`, and it never calls the hook that wakes a
+  threads than online CPUs` (not rechecked on 1.27.5), and upstream never calls the hook that wakes a
   halted CPU. It compiles this project without a warning, so the build
   checks the toolchain's runtime source and stops if the changes are
   missing (`scripts/check-toolchain.sh`).
