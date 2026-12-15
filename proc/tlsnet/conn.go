@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ninjacato/tamago-ec2/proc"
+	"github.com/ninjacato/tamago-ec2/proc/login"
 	"github.com/ninjacato/tamago-ec2/user/abi"
 )
 
@@ -45,6 +46,24 @@ type conn struct {
 	state  atomic.Uint32
 	err    error // why the state is stateFailed; set before the state
 	notify atomic.Pointer[func(proc.Events)]
+
+	// publicCA: the peer proved a host name to a certificate authority
+	// and has no service name.
+	publicCA bool
+
+	// What the service sends passes through filter while filtering is
+	// set (package proc/login). fmu guards filter and inject, the bytes
+	// to hand to the service ahead of what the peer sent. held keeps
+	// the peer's bytes back.
+	fmu       sync.Mutex
+	filter    login.Filter
+	inject    []byte
+	filtering atomic.Bool
+	injected  atomic.Bool
+	held      atomic.Bool
+	// refused: the filter refused what the service sent; the
+	// connection is over for both directions.
+	refused atomic.Bool
 
 	// What the kernel established about the peer, set before stateOpen.
 	peerService string
@@ -111,6 +130,11 @@ func (c *conn) handshake(ctx context.Context) error {
 	if len(cs.PeerCertificates) == 0 {
 		return errors.New("tlsnet: no peer certificate after the handshake")
 	}
+	if c.publicCA {
+		c.peerCert = cs.PeerCertificates[0].Raw
+		c.protocol = cs.NegotiatedProtocol
+		return nil
+	}
 	service, ok := c.n.cfg.Registry.Service(cs.PeerCertificates[0].PublicKey)
 	if !ok {
 		return errors.New("tlsnet: the peer's key is not in the registry")
@@ -153,7 +177,16 @@ func (c *conn) Ready() proc.Events {
 	case stateHandshake:
 		return 0
 	case stateOpen:
+		if c.refused.Load() {
+			return abi.EventRead | abi.EventWrite
+		}
 		ev := c.lower.Ready() & abi.EventRead
+		if c.held.Load() {
+			ev = 0
+		}
+		if c.injected.Load() {
+			ev |= abi.EventRead
+		}
 		c.mu.Lock()
 		if len(c.pending)-c.off < sendLimit {
 			ev |= abi.EventWrite
@@ -180,6 +213,26 @@ func (c *conn) unusable() error {
 func (c *conn) Read(p []byte) (int, error) {
 	if c.state.Load() != stateOpen {
 		return 0, c.unusable()
+	}
+	if c.refused.Load() {
+		return 0, proc.Errno(abi.ErrConnReset)
+	}
+	if c.filtering.Load() || c.injected.Load() {
+		c.fmu.Lock()
+		n := copy(p, c.inject)
+		c.inject = c.inject[n:]
+		if len(c.inject) == 0 {
+			c.inject = nil
+			c.injected.Store(false)
+		}
+		held := c.held.Load()
+		c.fmu.Unlock()
+		if n > 0 {
+			return n, nil
+		}
+		if held {
+			return 0, proc.ErrWouldBlock
+		}
 	}
 	n, err := c.tc.Read(p)
 	// Reading can make TLS answer, with a key update for one.
@@ -218,12 +271,80 @@ func (c *conn) Write(p []byte) (int, error) {
 	if len(p) > maxPlain {
 		p = p[:maxPlain]
 	}
+	if c.filtering.Load() {
+		if n, err, done := c.writeFiltered(p); done {
+			return n, err
+		}
+	}
 	n, err := c.tc.Write(p)
 	c.kick()
 	if err != nil && n == 0 {
 		return 0, lowerErrno(err)
 	}
 	return n, nil
+}
+
+// setFilter installs the filter a log-in returned, before the connection
+// is opened.
+func (c *conn) setFilter(f login.Filter) {
+	if f == nil || f.Done() {
+		return
+	}
+	c.filter = f
+	c.held.Store(f.Hold())
+	c.filtering.Store(true)
+}
+
+// writeFiltered passes what the service wrote through the filter. done is
+// false when the filter has gone meanwhile and the bytes are still to be
+// written.
+func (c *conn) writeFiltered(p []byte) (n int, err error, done bool) {
+	c.fmu.Lock()
+	defer c.fmu.Unlock()
+	if c.filter == nil {
+		return 0, nil, false
+	}
+	forward, reply, err := c.filter.Outbound(p)
+	if err != nil {
+		// The connection is of no more use: what the service sent
+		// is not what may be sent here.
+		c.n.logf("tlsnet: %v", err)
+		c.mu.Lock()
+		c.broken = true
+		c.mu.Unlock()
+		c.lower.Shutdown(true, true)
+		c.refused.Store(true)
+		c.event(abi.EventRead | abi.EventWrite)
+		if errors.Is(err, login.ErrDenied) {
+			c.n.Denied.Add(1)
+			return 0, proc.Errno(abi.ErrAccess), true
+		}
+		return 0, proc.Errno(abi.ErrConnReset), true
+	}
+	wake := len(reply) > 0
+	if wake {
+		c.inject = append(c.inject, reply...)
+		c.injected.Store(true)
+	}
+	if held := c.filter.Hold(); held != c.held.Load() {
+		c.held.Store(held)
+		wake = true
+	}
+	if c.filter.Done() {
+		c.filter = nil
+		c.filtering.Store(false)
+	}
+	// In the order of the service's writes: still under the lock.
+	if len(forward) > 0 {
+		if _, err := c.tc.Write(forward); err != nil {
+			return 0, lowerErrno(err), true
+		}
+		c.kick()
+	}
+	if wake {
+		c.event(abi.EventRead)
+	}
+	return len(p), nil, true
 }
 
 // lowerErrno turns an error of the TLS layer into what the service sees.
@@ -444,6 +565,14 @@ func (r *rawConn) wait() bool {
 		r.timedOut.Store(true)
 		return false
 	}
+}
+
+// cause replaces the error of a read or write that ended at the deadline.
+func (r *rawConn) cause(err error) error {
+	if r.timedOut.Load() {
+		return errTimeout
+	}
+	return err
 }
 
 func (r *rawConn) failure() error {

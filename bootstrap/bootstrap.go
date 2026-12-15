@@ -269,6 +269,7 @@ func Run(start func()) {
 		return
 	}
 	region := location.Region
+	instanceRegion, instanceMetadata = region, md
 	count, err := certs.InstallRegionalRoots(ctx, region)
 	cancel()
 	if err != nil {

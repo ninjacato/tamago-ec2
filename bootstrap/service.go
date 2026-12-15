@@ -15,14 +15,19 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials/ec2rolecreds"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/usbarmory/go-boot/uefi"
 	"github.com/usbarmory/go-boot/uefi/x64"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/ninjacato/tamago-ec2/proc"
+	"github.com/ninjacato/tamago-ec2/proc/login"
 	"github.com/ninjacato/tamago-ec2/proc/netstack"
 	"github.com/ninjacato/tamago-ec2/proc/tlsnet"
 	"github.com/ninjacato/tamago-ec2/proc/token"
@@ -237,3 +242,44 @@ func TakeEnv(name string) (string, bool) {
 	}
 	return value, ok
 }
+
+// Set when the network is up and the instance's region is known.
+var (
+	instanceRegion   string
+	instanceMetadata *imds.Client
+)
+
+// Region returns the AWS region the instance runs in, once the bootstrap
+// has asked for it: by the time the application starts.
+func Region() string { return instanceRegion }
+
+// InstanceCredentials returns the credentials of the instance's role, for
+// the log-ins and the request signing that the kernel does for a service
+// (package proc/login). They come from the instance metadata service, which
+// only the kernel can reach, and are fetched again shortly before they
+// expire.
+func InstanceCredentials() login.CredentialsFunc {
+	var cache *aws.CredentialsCache
+	var once sync.Once
+	return func() (login.Credentials, error) {
+		if instanceMetadata == nil {
+			return login.Credentials{}, errors.New("the instance's credentials are not available before the network is up")
+		}
+		once.Do(func() {
+			role := ec2rolecreds.New(func(o *ec2rolecreds.Options) { o.Client = instanceMetadata })
+			cache = aws.NewCredentialsCache(role)
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := cache.Retrieve(ctx)
+		if err != nil {
+			return login.Credentials{}, err
+		}
+		return login.Credentials{AccessKeyID: c.AccessKeyID, SecretAccessKey: c.SecretAccessKey, SessionToken: c.SessionToken}, nil
+	}
+}
+
+// ConfigurationService returns the name under which the bootstrap read the
+// configuration from SSM Parameter Store (/application/<name>/...), or the
+// empty string if the image was built without one.
+func ConfigurationService() string { return ssmService }

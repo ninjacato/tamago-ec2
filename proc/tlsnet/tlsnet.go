@@ -18,8 +18,14 @@
 // port names the services that may connect; a destination names the one
 // service that must answer.
 //
-// Only TLS 1.3 is spoken, and the only key exchange is X25519MLKEM768, the
-// hybrid of X25519 and ML-KEM-768.
+// Only TLS 1.3 is spoken with them, and the only key exchange is
+// X25519MLKEM768, the hybrid of X25519 and ML-KEM-768.
+//
+// A destination outside that world, such as a database or an AWS endpoint,
+// proves its name with a certificate from a certificate authority instead
+// (Dial.PublicCA). On such a connection the kernel can also log in for the
+// service or sign its requests (Dial.Login, package proc/login), so that
+// the password or the access key stays in the kernel as well.
 //
 // The configuration is a Go value that the program which builds the kernel
 // hands to the kernel, so it is part of the kernel image.
@@ -37,10 +43,12 @@ import (
 	"math/big"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/ninjacato/tamago-ec2/proc"
+	"github.com/ninjacato/tamago-ec2/proc/login"
 	"github.com/ninjacato/tamago-ec2/user/abi"
 )
 
@@ -144,18 +152,49 @@ type Listen struct {
 // Dial describes a destination to which the kernel speaks TLS for the
 // service. It applies to connections the service makes by host name.
 type Dial struct {
+	// Host is the name the service asks for. "*.example.com" stands for
+	// every name that ends in ".example.com", for the brokers of a
+	// cluster.
 	Host string
 	Port uint16
 	// Service is the service that must answer: the kernel closes the
 	// connection if the server's key belongs to another one or to none.
 	Service string
+	// PublicCA is the other way to know the server, and excludes
+	// Service: the server must present a certificate for the host name
+	// that a certificate authority in Roots has signed. The kernel
+	// presents no certificate, and TLS 1.2 is accepted too.
+	PublicCA bool
+	// Roots are the certificate authorities for PublicCA. Nil means the
+	// kernel's own roots.
+	Roots *x509.CertPool
+	// ServerName replaces the host name in the check of the server's
+	// certificate.
+	ServerName string
 	// Protocols are the application protocols to offer (ALPN).
 	Protocols []string
+	// Login, if set, is run by the kernel when TLS is up and before the
+	// service gets the connection: a log-in with a secret that the
+	// service does not have.
+	Login login.Protocol
+}
+
+// matches reports whether the destination covers host.
+func (d *Dial) matches(host string, port uint16) bool {
+	if d.Port != port {
+		return false
+	}
+	if suffix, ok := strings.CutPrefix(d.Host, "*"); ok {
+		return len(host) > len(suffix) && strings.HasSuffix(host, suffix)
+	}
+	return d.Host == host
 }
 
 // Config says where the kernel speaks TLS and as whom.
 type Config struct {
 	// Key identifies the service to its peers. It stays in the kernel.
+	// It can be nil when there are no ports and every destination is a
+	// PublicCA one.
 	Key crypto.Signer
 	// Registry holds the keys of the peers.
 	Registry *Registry
@@ -203,6 +242,11 @@ type Network struct {
 	// Counters, for the application's diagnostics.
 	Handshakes atomic.Uint64 // completed
 	Failed     atomic.Uint64 // failed or refused
+	// Log-ins the kernel made for the service, and those that failed.
+	Logins       atomic.Uint64
+	LoginsFailed atomic.Uint64
+	// Requests of the service that a log-in's rules refused.
+	Denied atomic.Uint64
 }
 
 // New returns the network that speaks TLS on top of lower as cfg says.
@@ -210,9 +254,7 @@ func New(lower proc.Network, cfg Config) (*Network, error) {
 	if lower == nil {
 		return nil, errors.New("tlsnet: no network")
 	}
-	if cfg.Key == nil {
-		return nil, errors.New("tlsnet: no key")
-	}
+	needKey := len(cfg.Listen) > 0
 	for port, l := range cfg.Listen {
 		if len(l.Callers) == 0 {
 			return nil, fmt.Errorf("tlsnet: port %d has no callers", port)
@@ -227,15 +269,33 @@ func New(lower proc.Network, cfg Config) (*Network, error) {
 		if d.Host == "" || d.Port == 0 {
 			return nil, errors.New("tlsnet: a destination without host or port")
 		}
-		if !cfg.Registry.has(d.Service) {
+		if strings.HasPrefix(d.Host, "*") && (!strings.HasPrefix(d.Host, "*.") || len(d.Host) < 4 || strings.Contains(d.Host[1:], "*")) {
+			return nil, fmt.Errorf("tlsnet: %q: a pattern is \"*.\" and a domain", d.Host)
+		}
+		switch {
+		case d.PublicCA && d.Service != "":
+			return nil, fmt.Errorf("tlsnet: %s:%d: either a service or a certificate authority", d.Host, d.Port)
+		case d.PublicCA:
+		case d.Login != nil:
+			// A log-in is for a server outside the registry; one
+			// service proves itself to another with its key.
+			return nil, fmt.Errorf("tlsnet: %s:%d: a log-in needs PublicCA", d.Host, d.Port)
+		case !cfg.Registry.has(d.Service):
 			return nil, fmt.Errorf("tlsnet: %s:%d: service %q has no key in the registry", d.Host, d.Port, d.Service)
+		default:
+			needKey = true
 		}
 	}
-	cert, err := selfSigned(cfg.Key)
-	if err != nil {
-		return nil, err
+	n := &Network{lower: lower, cfg: cfg, timeout: cfg.HandshakeTimeout}
+	if cfg.Key != nil {
+		cert, err := selfSigned(cfg.Key)
+		if err != nil {
+			return nil, err
+		}
+		n.cert = cert
+	} else if needKey {
+		return nil, errors.New("tlsnet: no key")
 	}
-	n := &Network{lower: lower, cfg: cfg, cert: cert, timeout: cfg.HandshakeTimeout}
 	if n.timeout <= 0 {
 		n.timeout = 10 * time.Second
 	}
@@ -338,7 +398,7 @@ func (n *Network) Dial(to netip.AddrPort) (proc.Socket, error) {
 // DialName implements proc.NameDialer: to is the address that host was
 // resolved to.
 func (n *Network) DialName(host string, to netip.AddrPort) (proc.Socket, error) {
-	i := slices.IndexFunc(n.cfg.Dial, func(d Dial) bool { return d.Host == host && d.Port == to.Port() })
+	i := slices.IndexFunc(n.cfg.Dial, func(d Dial) bool { return d.matches(host, to.Port()) })
 	if i < 0 {
 		return n.lower.Dial(to)
 	}
@@ -348,7 +408,20 @@ func (n *Network) DialName(host string, to netip.AddrPort) (proc.Socket, error) 
 		return nil, err
 	}
 	c := newConn(n, s)
-	cfg := n.tlsConfig(d.Protocols, func(service string) bool { return service == d.Service })
+	var cfg *tls.Config
+	if d.PublicCA {
+		c.publicCA = true
+		name := d.ServerName
+		if name == "" {
+			name = host
+		}
+		// The checks of crypto/tls apply as they are: chain, name
+		// and validity. A session is not resumed, since no cache
+		// is set.
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.Roots, ServerName: name, NextProtos: d.Protocols}
+	} else {
+		cfg = n.tlsConfig(d.Protocols, func(service string) bool { return service == d.Service })
+	}
 	c.tc = tls.Client(&c.raw, cfg)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), n.timeout)
@@ -369,13 +442,37 @@ func (n *Network) DialName(host string, to netip.AddrPort) (proc.Socket, error) 
 				return
 			}
 		}
+		if d.Login != nil {
+			// What a protocol has to say before TLS, on the
+			// plain connection.
+			if err := d.Login.Before(&c.raw); err != nil {
+				n.Failed.Add(1)
+				n.logf("tlsnet: %s:%d before TLS: %v", host, d.Port, c.raw.cause(err))
+				c.fail(handshakeErrno(c.raw.cause(err)))
+				return
+			}
+		}
 		if err := c.handshake(ctx); err != nil {
 			n.Failed.Add(1)
-			n.logf("tlsnet: handshake with %s:%d: %v", d.Host, d.Port, err)
+			n.logf("tlsnet: handshake with %s:%d: %v", host, d.Port, err)
 			c.fail(handshakeErrno(err))
 			return
 		}
 		n.Handshakes.Add(1)
+		if d.Login != nil {
+			// Still in the handshake's time: reads and writes
+			// block until its deadline.
+			filter, err := d.Login.Login(c.tc, host)
+			if err != nil {
+				n.LoginsFailed.Add(1)
+				err = c.raw.cause(err)
+				n.logf("tlsnet: log-in at %s:%d: %v", host, d.Port, err)
+				c.fail(handshakeErrno(err))
+				return
+			}
+			n.Logins.Add(1)
+			c.setFilter(filter)
+		}
 		c.open()
 	}()
 	return c, nil
