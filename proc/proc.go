@@ -16,6 +16,7 @@ package proc
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -85,6 +86,12 @@ type Config struct {
 	// Sockets is the most sockets the service may have open at a time.
 	// Zero means 1024.
 	Sockets int
+
+	// Token makes a token with which the service identifies itself to
+	// the receiver, and says when the token ends (package proc/token).
+	// An error that is an Errno is passed to the service. Nil means no
+	// tokens.
+	Token func(audience string) (token string, expiry time.Time, err error)
 
 	// Profile makes the threads keep account of where their time goes,
 	// for Process.Profile. It reads the clock twice per system call.
@@ -598,6 +605,9 @@ func (t *thread) syscall() bool {
 		abi.SysShutdown, abi.SysClose, abi.SysSockAddrs, abi.SysSockError, abi.SysDialName, abi.SysSockPeer:
 		ret = p.socketCall(r.RAX, a, b, r.RDX)
 
+	case abi.SysToken:
+		ret = p.token(a, b, r.RDX)
+
 	default:
 		ret = errno(abi.ErrNoSys)
 	}
@@ -686,4 +696,40 @@ func (p *Process) write(va, n uint64) uint64 {
 		p.outMu.Unlock()
 	}
 	return 0
+}
+
+// token carries out SysToken.
+func (p *Process) token(va, n, room uint64) uint64 {
+	if p.cfg.Token == nil {
+		return errno(abi.ErrAccess)
+	}
+	if n == 0 || n > abi.MaxAudience || room < n {
+		return errno(abi.ErrInvalid)
+	}
+	name, ok := p.userBuffer(va, n)
+	if !ok {
+		return errno(abi.ErrFault)
+	}
+	// A copy: the service's other threads can change the buffer.
+	tok, expiry, err := p.cfg.Token(string(name))
+	if err != nil {
+		if e, ok := err.(Errno); ok && e > 0 && e < 4096 {
+			return errno(uint64(e))
+		}
+		return errno(abi.ErrIO)
+	}
+	need := uint64(8 + len(tok))
+	if need > abi.MaxToken {
+		return errno(abi.ErrIO)
+	}
+	if room < need {
+		return need
+	}
+	buf, ok := p.userBuffer(va, need)
+	if !ok {
+		return errno(abi.ErrFault)
+	}
+	binary.LittleEndian.PutUint64(buf, uint64(expiry.Unix()))
+	copy(buf[8:], tok)
+	return need
 }

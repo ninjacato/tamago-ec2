@@ -281,7 +281,9 @@ func (p *Process) socketCall(nr, a, b, c uint64) uint64 {
 			return errno(abi.ErrInvalid)
 		}
 		to := netip.AddrPortFrom(netip.AddrFrom4([4]byte{byte(a), byte(a >> 8), byte(a >> 16), byte(a >> 24)}), uint16(b))
-		if p.cfg.Dial == nil || !p.cfg.Dial(to) {
+		// Whatever the kernel's application allows, never the machine
+		// itself or the link's own services (see reachable).
+		if p.cfg.Dial == nil || !reachable(to.Addr()) || !p.cfg.Dial(to) {
 			return errno(abi.ErrAccess)
 		}
 		s, err := p.cfg.Network.Dial(to)

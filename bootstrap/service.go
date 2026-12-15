@@ -12,9 +12,11 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/usbarmory/go-boot/uefi"
 	"github.com/usbarmory/go-boot/uefi/x64"
@@ -23,6 +25,7 @@ import (
 	"github.com/ninjacato/tamago-ec2/proc"
 	"github.com/ninjacato/tamago-ec2/proc/netstack"
 	"github.com/ninjacato/tamago-ec2/proc/tlsnet"
+	"github.com/ninjacato/tamago-ec2/proc/token"
 	"github.com/ninjacato/tamago-ec2/ring3"
 	"github.com/ninjacato/tamago-ec2/user/abi"
 )
@@ -108,6 +111,10 @@ type ServiceOptions struct {
 	// to the destinations it names (package proc/tlsnet). The ports
 	// must also be in Listen and the destinations allowed by DialName.
 	TLS *tlsnet.Config
+	// Token makes the kernel issue tokens with which the service
+	// identifies itself to the receivers it lists (package proc/token).
+	// With TLS and Token a service needs no key of its own.
+	Token *token.Config
 	// Profile and NoYield are proc.Config's.
 	Profile bool
 	NoYield bool
@@ -153,6 +160,20 @@ func StartService(image []byte, opt ServiceOptions) (*proc.Process, error) {
 		}
 		network = n
 	}
+	var tokens func(string) (string, time.Time, error)
+	if opt.Token != nil {
+		issuer, err := token.New(*opt.Token)
+		if err != nil {
+			return nil, err
+		}
+		tokens = func(audience string) (string, time.Time, error) {
+			t, expiry, err := issuer.Token(audience)
+			if err == token.ErrAudience {
+				err = proc.Errno(abi.ErrAccess)
+			}
+			return t, expiry, err
+		}
+	}
 	return proc.Start(image, serviceMemory, proc.Config{
 		Threads: runtime.GOMAXPROCS(0),
 		Clock: func() (float64, int64) {
@@ -173,6 +194,7 @@ func StartService(image []byte, opt ServiceOptions) (*proc.Process, error) {
 		DialName: opt.DialName,
 		Resolve:  resolve,
 		Sockets:  opt.Sockets,
+		Token:    tokens,
 		Profile:  opt.Profile,
 		NoYield:  opt.NoYield,
 	})
@@ -201,4 +223,17 @@ func resolveName(ctx context.Context, host string) ([]netip.Addr, error) {
 	}
 	// The name may well exist: the resolver could not tell.
 	return nil, proc.Errno(abi.ErrHostUnreach)
+}
+
+// TakeEnv returns an environment variable of the kernel and removes it. It
+// is for a secret that arrived with the configuration (see package
+// internal/ssmenv), such as the service's private key: the caller hands it
+// to the part of the kernel that needs it, and nothing that lists the
+// environment later shows it. A service at ring 3 has no environment.
+func TakeEnv(name string) (string, bool) {
+	value, ok := os.LookupEnv(name)
+	if ok {
+		os.Unsetenv(name)
+	}
+	return value, ok
 }

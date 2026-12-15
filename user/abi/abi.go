@@ -125,7 +125,10 @@ const (
 	// SysDial(ip, port) starts a connection to the IPv4 address (four
 	// bytes, the first in the lowest byte) and port and returns its
 	// handle at once. EventWrite reports the outcome; SysSockError
-	// tells it. The kernel decides where a service may connect to.
+	// tells it. The kernel decides where a service may connect to, and
+	// never allows the machine itself or a link-local address, where
+	// the instance metadata service hands out the machine's
+	// credentials.
 	SysDial = 18
 	// SysRecv(handle, buf, n) receives at most n bytes and returns how
 	// many. Zero means the peer has finished sending.
@@ -169,6 +172,16 @@ const (
 	// ErrNotConn means the connection is not one the kernel protects,
 	// or is not established.
 	SysSockPeer = 26
+	// SysToken(buf, n, m) makes a token with which the service tells
+	// another service who it is. The first n bytes of buf name the
+	// receiver; buf has room for m bytes. The kernel holds the key and
+	// writes the whole token; the receiver's name is all the service
+	// decides. The kernel writes to buf, if all of it fits in m bytes:
+	// the time the token ends (8 bytes, little-endian, seconds since
+	// 1970), then the token. It returns the number of bytes all of it
+	// takes, also when m is too small. ErrAccess means the kernel makes
+	// no tokens for this service or none for this receiver.
+	SysToken = 27
 )
 
 // SockAddrs is the size of the addresses of a socket as SysAccept and
@@ -223,4 +236,8 @@ const (
 	MaxName = 253
 	// MaxPeer is the most SysSockPeer writes.
 	MaxPeer = 64 << 10
+	// MaxAudience is the longest receiver's name SysToken takes, and
+	// MaxToken the most it writes.
+	MaxAudience = 255
+	MaxToken    = 16 << 10
 )

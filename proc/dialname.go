@@ -69,10 +69,12 @@ func validName(host string) bool {
 	return host != ""
 }
 
-// reachable reports whether a name may lead to an address. Whoever answers
-// for an allowed name must not be able to point the service at the machine
-// itself or at the link's own services, such as the instance metadata
-// service, which hands out the machine's credentials.
+// reachable reports whether a service may connect to an address at all,
+// by name or by address. Neither whoever answers for an allowed name nor
+// a generous permission for addresses may lead the service to the machine
+// itself or to the link's own services, such as the instance metadata
+// service: that one hands out the machine's credentials, with which the
+// service could fetch what the kernel keeps from it.
 func reachable(a netip.Addr) bool {
 	return a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() && !a.IsMulticast() &&
 		!a.IsUnspecified() && a != netip.AddrFrom4([4]byte{255, 255, 255, 255})

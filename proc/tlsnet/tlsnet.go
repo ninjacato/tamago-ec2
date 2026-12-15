@@ -88,6 +88,29 @@ func (r *Registry) AddPEM(service string, keyPEM []byte) error {
 	return r.Add(service, key)
 }
 
+// ParsePrivateKey reads a private key in PEM: PKCS #8 ("PRIVATE KEY") or,
+// for an ECDSA key, SEC 1 ("EC PRIVATE KEY").
+func ParsePrivateKey(keyPEM []byte) (crypto.Signer, error) {
+	block, _ := pem.Decode(keyPEM)
+	if block == nil {
+		return nil, errors.New("tlsnet: the private key is not PEM")
+	}
+	switch block.Type {
+	case "EC PRIVATE KEY":
+		return x509.ParseECPrivateKey(block.Bytes)
+	case "PRIVATE KEY":
+		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		if key, ok := parsed.(crypto.Signer); ok {
+			return key, nil
+		}
+		return nil, fmt.Errorf("tlsnet: a %T cannot sign", parsed)
+	}
+	return nil, fmt.Errorf("tlsnet: unexpected PEM type %q", block.Type)
+}
+
 // Service returns the service that key belongs to.
 func (r *Registry) Service(key crypto.PublicKey) (string, bool) {
 	if r == nil {
